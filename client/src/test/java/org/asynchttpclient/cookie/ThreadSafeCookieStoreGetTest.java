@@ -197,4 +197,58 @@ public class ThreadSafeCookieStoreGetTest {
         List<Cookie> result = store.get(Uri.create("http://www.bar.com/"));
         assertTrue(result.isEmpty(), "no cookies should match an unrelated domain");
     }
+
+    private static final String[] UNRELATED_HOSTS = {
+            "http://www.bar.com/", "https://www.bar.com/",
+            "http://api.eu.service.bar.org/x", "https://api.eu.service.bar.org/x",
+            "http://192.0.2.10/", "https://192.0.2.10/",
+            "http://localhost/", "http://127.0.0.1/",
+    };
+
+    @Test
+    public void anEmptyJarReturnsNothingForAnyHost() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        for (String url : UNRELATED_HOSTS) {
+            assertTrue(store.get(Uri.create(url)).isEmpty(), url);
+        }
+    }
+
+    @Test
+    public void aClearedJarReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri uri = Uri.create("http://www.foo.com/");
+        store.add(uri, ClientCookieDecoder.LAX.decode("ALPHA=VALUE1; Path=/"));
+        store.clear();
+
+        assertTrue(store.get(uri).isEmpty());
+    }
+
+    @Test
+    public void aPopulatedJarReturnsNothingForAnUnrelatedHost() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("https://www.foo.com/"), ClientCookieDecoder.LAX.decode("TLS=V; Secure; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("HOST=V; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("PARENT=V; Domain=foo.com; Path=/"));
+        store.add(Uri.create("http://198.51.100.7/"), ClientCookieDecoder.LAX.decode("IP=V; Path=/"));
+
+        for (String url : UNRELATED_HOSTS) {
+            assertTrue(store.get(Uri.create(url)).isEmpty(), url);
+        }
+        assertEquals(setOf("TLS=V", "HOST=V", "PARENT=V"), namesValues(store.get(Uri.create("https://www.foo.com/"))));
+        assertEquals(setOf("HOST=V", "PARENT=V"), namesValues(store.get(Uri.create("http://www.foo.com/"))));
+        assertEquals(setOf("PARENT=V"), namesValues(store.get(Uri.create("http://api.eu.foo.com/"))));
+        assertEquals(setOf("IP=V"), namesValues(store.get(Uri.create("http://198.51.100.7/"))));
+    }
+
+    @Test
+    public void aBucketWithNoMatchReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("https://www.foo.com/"), ClientCookieDecoder.LAX.decode("TLS=V; Secure; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("DEEP=V; Path=/deep"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("HOST=V; Path=/"));
+
+        assertEquals(setOf("DEEP=V", "HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/deep"))));
+        assertEquals(setOf("HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/x"))));
+        assertTrue(store.get(Uri.create("http://sub.www.foo.com/deep")).isEmpty(), "host-only cookies only");
+    }
 }
