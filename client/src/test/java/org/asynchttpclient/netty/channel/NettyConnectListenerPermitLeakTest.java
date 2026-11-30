@@ -19,6 +19,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.DecoderException;
 import io.netty.handler.ssl.NotSslRecordException;
+import io.netty.util.AttributeKey;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import org.asynchttpclient.AsyncCompletionHandler;
@@ -47,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -390,4 +392,45 @@ class NettyConnectListenerPermitLeakTest {
         }
     }
 
+    /**
+     * Without a semaphore (unlimited connections) a new connection takes no permit and binds no release.
+     */
+    @Test
+    void noSemaphoreBindsNoPermitRelease() throws Exception {
+        NettyResponseFuture<Object> future = newFuture(HTTPS_URL, null, noopHandler());
+        future.acquirePartitionLockLazily();
+        assertNull(future.takePartitionKeyLock(), "sanity: no permit was taken");
+
+        NettyConnectListener<Object> listener = new NettyConnectListener<>(future, null, channelManager, null);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            listener.onSuccess(channel, new InetSocketAddress("127.0.0.1", 12345));
+            assertFalse(channel.hasAttr(AttributeKey.valueOf("permitRelease")));
+            Channels.releasePermit(channel);
+            channel.close().sync();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void aFiniteSemaphoreBindsThePermitReleaseToTheChannel() throws Exception {
+        CountingSemaphore semaphore = new CountingSemaphore(new PerHostConnectionSemaphore(1, 0));
+        NettyResponseFuture<Object> future = newFuture(HTTPS_URL, semaphore, noopHandler());
+        future.acquirePartitionLockLazily();
+
+        NettyConnectListener<Object> listener = new NettyConnectListener<>(future, null, channelManager, semaphore);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            listener.onSuccess(channel, new InetSocketAddress("127.0.0.1", 12345));
+            assertTrue(channel.hasAttr(AttributeKey.valueOf("permitRelease")));
+
+            Channels.releasePermit(channel);
+            assertEquals(1, semaphore.releases.get());
+            channel.close().sync();
+            assertEquals(1, semaphore.releases.get(), "the close listener must not release a second time");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
 }
