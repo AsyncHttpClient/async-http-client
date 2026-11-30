@@ -103,6 +103,88 @@ public class SecureCookieSchemeTest {
     }
 
     @Test
+    public void theOverlayCheckFindsParentAndChildDomainsAmongUnrelatedOnes() {
+        ThreadSafeCookieStore parent = storeWithUnrelatedDomains();
+        set(parent, "https://example.com/", "SID=good; Secure; Domain=example.com; Path=/");
+        set(parent, "http://a.b.example.com/", "SID=evil; Path=/");
+        assertEquals(201, parent.getAll().size(), "a plaintext cookie under a Secure parent's domain");
+
+        ThreadSafeCookieStore child = storeWithUnrelatedDomains();
+        set(child, "https://a.b.example.com/", "SID=good; Secure; Path=/");
+        set(child, "http://www.example.com/", "SID=evil; Domain=example.com; Path=/");
+        assertEquals(201, child.getAll().size(), "a plaintext Domain cookie over a Secure grandchild's host");
+    }
+
+    /** A sibling host does not domain-match, but a Domain cookie for the parent covers the sibling too. */
+    @Test
+    public void theOverlayCheckIgnoresASiblingHost() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "https://a.example.com/", "SID=good; Secure; Path=/");
+        set(store, "http://b.example.com/", "SID=other; Path=/");
+        assertEquals(2, store.getAll().size(), store.getAll().toString());
+
+        set(store, "http://b.example.com/", "SID=evil; Domain=example.com; Path=/");
+        assertEquals(2, store.getAll().size(), store.getAll().toString());
+    }
+
+    /** Names that only end in the same characters do not domain-match. */
+    @Test
+    public void theOverlayCheckIgnoresBareSuffixes() {
+        for (String secure : new String[]{"https://notexample.com/", "https://www.notexample.com/",
+                "https://example.co/", "https://xample.com/"}) {
+            ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+            set(store, secure, "SID=good; Secure; Path=/");
+            set(store, "http://b.example.com/", "SID=other; Domain=example.com; Path=/");
+            set(store, "http://www.example.com/", "SID=other; Path=/");
+            assertEquals(3, store.getAll().size(), secure + ": " + store.getAll());
+        }
+    }
+
+    /** RFC 6265 section 5.1.3: an IP address domain-matches only itself. */
+    @Test
+    public void anIpAddressOnlyOverlaysItself() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "https://198.51.100.1/", "SID=good; Secure; Path=/");
+        set(store, "http://100.1/", "SID=other; Path=/");
+        set(store, "http://51.100.1/", "SID=other; Path=/");
+        assertEquals(3, store.getAll().size(), "an address ending in another one: " + store.getAll());
+
+        set(store, "http://198.51.100.1/", "SID=evil; Path=/");
+        assertEquals(3, store.getAll().size(), "the same address: " + store.getAll());
+        assertEquals("good", sent(store, "https://198.51.100.1/", "SID"));
+    }
+
+    @Test
+    public void aTrailingDotDoesNotEscapeTheOverlayCheck() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "https://example.com./", "SID=good; Secure; Path=/");
+        set(store, "http://example.com/", "SID=evil; Path=/");
+        set(store, "http://www.example.com./", "SID=evil; Domain=example.com.; Path=/");
+        set(store, "http://www.example.com./", "SID=evil; Domain=.example.com; Path=/");
+        assertEquals(1, store.getAll().size(), store.getAll().toString());
+        assertEquals("good", sent(store, "https://example.com/", "SID"));
+    }
+
+    /** A Secure cookie a loopback server set over plaintext is still protected from a non-loopback subdomain. */
+    @Test
+    public void aLoopbackSecureCookieIsProtectedFromANonLoopbackSubdomain() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "http://localhost:8080/", "dev=good; Secure; Path=/");
+        set(store, "http://www.localhost/", "dev=evil; Path=/");
+        assertEquals(1, store.getAll().size(), store.getAll().toString());
+        assertEquals("good", sent(store, "http://localhost:8080/", "dev"));
+    }
+
+    private static ThreadSafeCookieStore storeWithUnrelatedDomains() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        for (int i = 0; i < 100; i++) {
+            set(store, "https://www.site" + i + ".com/", "SID=" + i + "; Secure; Path=/");
+            set(store, "https://example" + i + ".com/", "SID=" + i + "; Secure; Path=/");
+        }
+        return store;
+    }
+
+    @Test
     public void thePathOverlayRuleIsOneWay() {
         ThreadSafeCookieStore store = new ThreadSafeCookieStore();
         set(store, "https://example.com/login", "SID=real; Path=/login; Secure");
