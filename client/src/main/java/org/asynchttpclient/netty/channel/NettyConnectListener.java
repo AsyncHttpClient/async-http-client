@@ -99,7 +99,7 @@ public final class NettyConnectListener<T> {
         // request's object graph for the lifetime of a long-lived (HTTP/2) connection.
         final ConnectionSemaphore semaphore = connectionSemaphore;
         final Object partitionKeyLock = semaphore != null ? future.takePartitionKeyLock() : null;
-        final AtomicReference<Object> permit = new AtomicReference<>(partitionKeyLock);
+        final AtomicReference<Object> permit = partitionKeyLock != null ? new AtomicReference<>(partitionKeyLock) : null;
         if (partitionKeyLock != null) {
             // Also reachable from the channel, so an abort can return the permit before it tells the handler.
             Channels.setPermitRelease(channel, () -> releasePermitOnce(semaphore, permit));
@@ -332,6 +332,9 @@ public final class NettyConnectListener<T> {
      * prune a live entry from the per-host map.
      */
     private static void releasePermitOnce(ConnectionSemaphore semaphore, AtomicReference<Object> permit) {
+        if (permit == null) {
+            return;
+        }
         Object partitionKeyLock = permit.getAndSet(null);
         if (partitionKeyLock != null && semaphore != null) {
             semaphore.releaseChannelLock(partitionKeyLock);
