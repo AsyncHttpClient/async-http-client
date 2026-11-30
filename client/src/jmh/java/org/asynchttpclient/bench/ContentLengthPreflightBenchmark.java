@@ -1,0 +1,98 @@
+/*
+ *    Copyright (c) 2026 AsyncHttpClient Project. All rights reserved.
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+package org.asynchttpclient.bench;
+
+import org.asynchttpclient.Request;
+import org.asynchttpclient.RequestBuilder;
+import org.asynchttpclient.netty.request.NettyRequestFactory;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+import java.nio.charset.Charset;
+import java.util.concurrent.TimeUnit;
+
+import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.asynchttpclient.util.HttpUtils.urlEncodeFormParams;
+
+/**
+ * The check NettyRequestSender runs on a caller's {@code Content-Length} header before it takes a pooled connection,
+ * for a String or form body. The body itself is built again for the request, so any encoding done by the check is
+ * done twice per attempt. Run the same benchmark before and after a change to the check.
+ */
+@State(Scope.Thread)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+public class ContentLengthPreflightBenchmark {
+
+    @Param({"string", "form"})
+    public String body;
+
+    // In chars of the text before encoding.
+    @Param({"200", "65536"})
+    public int length;
+
+    /**
+     * ascii: 7-bit text; multibyte: Cyrillic text, 2 bytes per char in UTF-8 and 6 chars per char in a form.
+     */
+    @Param({"ascii", "multibyte"})
+    public String text;
+
+    private Request request;
+    private MethodHandle checkContentLength;
+
+    @Setup(Level.Trial)
+    public void setup() throws Exception {
+        String unit = "ascii".equals(text) ? "{\"id\":12345,\"name\":\"value\"} " : "\u043f\u0440\u0438\u0432\u0435\u0442 ";
+        StringBuilder sb = new StringBuilder(length + unit.length());
+        while (sb.length() < length) {
+            sb.append(unit);
+        }
+        sb.setLength(length);
+        String content = sb.toString();
+        Charset charset = UTF_8;
+
+        RequestBuilder builder = new RequestBuilder("POST").setUrl("http://localhost/").setCharset(charset);
+        long bodyLength;
+        if ("string".equals(body)) {
+            builder.setBody(content);
+            bodyLength = content.getBytes(charset).length;
+        } else {
+            builder.addFormParam("field", content);
+            bodyLength = urlEncodeFormParams(builder.build().getFormParams(), charset).remaining();
+        }
+        request = builder.setHeader(CONTENT_LENGTH, bodyLength).build();
+
+        Method method = NettyRequestFactory.class.getDeclaredMethod("checkContentLength", Request.class);
+        method.setAccessible(true);
+        checkContentLength = MethodHandles.lookup().unreflect(method);
+    }
+
+    @Benchmark
+    public void checkContentLength() throws Throwable {
+        checkContentLength.invokeExact(request);
+    }
+}

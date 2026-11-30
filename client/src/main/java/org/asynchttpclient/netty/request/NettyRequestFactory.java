@@ -30,6 +30,7 @@ import io.netty.handler.codec.http.cookie.Cookie;
 import io.netty.handler.codec.http.cookie.ClientCookieEncoder;
 import io.netty.util.AsciiString;
 import org.asynchttpclient.AsyncHttpClientConfig;
+import org.asynchttpclient.Param;
 import org.asynchttpclient.Realm;
 import org.asynchttpclient.Request;
 import org.asynchttpclient.netty.request.body.NettyBody;
@@ -77,6 +78,7 @@ import static io.netty.handler.codec.http.HttpHeaderNames.SEC_WEBSOCKET_VERSION;
 import static io.netty.handler.codec.http.HttpHeaderNames.TRANSFER_ENCODING;
 import static io.netty.handler.codec.http.HttpHeaderNames.UPGRADE;
 import static io.netty.handler.codec.http.HttpHeaderNames.USER_AGENT;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.asynchttpclient.util.AuthenticatorUtils.perRequestAuthorizationHeader;
 import static org.asynchttpclient.util.AuthenticatorUtils.perRequestProxyAuthorizationHeader;
 import static org.asynchttpclient.util.HttpUtils.ACCEPT_ALL_HEADER_VALUE;
@@ -321,7 +323,7 @@ public final class NettyRequestFactory {
             streamContentLength(request, -1);
             return;
         } else if (isNonEmpty(request.getFormParams())) {
-            length = urlEncodeFormParams(request.getFormParams(), request.getCharset()).remaining();
+            length = formBodyLength(request.getFormParams(), request.getCharset());
         } else if (isNonEmpty(request.getBodyParts())) {
             length = UNKNOWN_LENGTH;
         } else if (request.getFile() != null) {
@@ -338,6 +340,46 @@ public final class NettyRequestFactory {
             length = 0;
         }
         checkContentLength(request, length);
+    }
+
+    // The length of urlEncodeFormParams(params, charset), counted without encoding for UTF-8. It follows
+    // Utf8UrlEncoder.encodeAndAppendFormElement, whose output is ASCII: one byte per char.
+    static long formBodyLength(List<Param> params, @Nullable Charset charset) {
+        if (!UTF_8.equals(charset)) {
+            return urlEncodeFormParams(params, charset).remaining();
+        }
+        // The '&' between the params.
+        long length = params.size() - 1;
+        for (Param param : params) {
+            length += formFieldLength(param.getName());
+            String value = param.getValue();
+            if (value != null) {
+                length += 1 + formFieldLength(value);
+            }
+        }
+        return length;
+    }
+
+    private static long formFieldLength(String field) {
+        long length = 0;
+        int c;
+        for (int i = 0; i < field.length(); i += Character.charCount(c)) {
+            c = Character.codePointAt(field, i);
+            if (c < 0x80) {
+                // Left as it is, or a space as '+'; any other byte as %XX.
+                length += isFormSafe(c) || c == ' ' ? 1 : 3;
+            } else {
+                // %XX for each byte of the code point's UTF-8 form; an unpaired surrogate takes 3 bytes.
+                length += c < 0x800 ? 6 : c < 0x10000 ? 9 : 12;
+            }
+        }
+        return length;
+    }
+
+    // Utf8UrlEncoder's FORM_URL_ENCODED_SAFE_CHARS.
+    private static boolean isFormSafe(int c) {
+        return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+                || c == '-' || c == '.' || c == '_' || c == '*';
     }
 
     // A file that is not there fails when its body is built, with its own error.
