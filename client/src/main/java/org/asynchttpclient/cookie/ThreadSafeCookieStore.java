@@ -78,8 +78,11 @@ public final class ThreadSafeCookieStore implements CookieStore {
 
     @Override
     public List<Cookie> get(Uri uri) {
-        String domain = requestDomain(uri);
-        return get(domain, requestPath(uri), uri.isSecured(), isSecureContext(uri, domain));
+        // Most clients never receive a cookie; an empty jar cannot match, so skip the host work.
+        if (cookieJar.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return get(uri, requestDomain(uri), requestPath(uri));
     }
 
     @Override
@@ -404,7 +407,12 @@ public final class ThreadSafeCookieStore implements CookieStore {
         return false;
     }
 
-    private List<Cookie> get(String domain, String path, boolean tls, boolean secure) {
+    private List<Cookie> get(Uri uri, String domain, String path) {
+        boolean tls = uri.isSecured();
+        // Resolved at the first bucket found: on plaintext it parses the host as an address, and a host
+        // with no bucket in its domain chain never needs it.
+        boolean secure = false;
+        boolean secureResolved = false;
         boolean exactDomainMatch = true;
         String subDomain = domain;
         List<Map.Entry<CookieKey, StoredCookie>> results = null;
@@ -413,17 +421,21 @@ public final class ThreadSafeCookieStore implements CookieStore {
         boolean walkParents = !isIpAddressLiteral(domain);
 
         while (MiscUtils.isNonEmpty(subDomain)) {
-            // Lazily allocate a single result list and append matches straight into it; an imperative
-            // scan avoids the per-sub-domain-level Stream pipeline (filter/map stages, two capturing
-            // lambdas, a spliterator and the Collectors.toList intermediate list) that this ran on every
-            // cookie-enabled request.
-            if (results == null) {
-                results = new ArrayList<>(4);
-            }
-            int from = results.size();
-            collectStoredCookies(subDomain, path, tls, secure, exactDomainMatch, results);
-            if (results.size() - from > 1) {
-                results.subList(from, results.size()).sort(LONGER_PATH_FIRST);
+            Map<CookieKey, StoredCookie> bucket = cookieJar.get(subDomain);
+            if (bucket != null) {
+                if (!secureResolved) {
+                    secure = isSecureContext(uri, domain);
+                    secureResolved = true;
+                }
+                // Lazily allocate a single result list and append matches straight into it; an imperative
+                // scan avoids the per-sub-domain-level Stream pipeline (filter/map stages, two capturing
+                // lambdas, a spliterator and the Collectors.toList intermediate list) that this ran on every
+                // cookie-enabled request.
+                int from = results == null ? 0 : results.size();
+                results = collectStoredCookies(bucket, path, tls, secure, exactDomainMatch, results);
+                if (results != null && results.size() - from > 1) {
+                    results.subList(from, results.size()).sort(LONGER_PATH_FIRST);
+                }
             }
             if (!walkParents) {
                 break;
@@ -432,7 +444,7 @@ public final class ThreadSafeCookieStore implements CookieStore {
             exactDomainMatch = false;
         }
 
-        if (results == null || results.isEmpty()) {
+        if (results == null) {
             return Collections.emptyList();
         }
         if (results.size() == 1) {
@@ -464,13 +476,9 @@ public final class ThreadSafeCookieStore implements CookieStore {
                     .reversed()
                     .thenComparingLong(entry -> entry.getValue().seq);
 
-    private void collectStoredCookies(String domain, String path, boolean tls, boolean secure, boolean isExactMatch,
-                                      List<Map.Entry<CookieKey, StoredCookie>> out) {
-        final Map<CookieKey, StoredCookie> innerMap = cookieJar.get(domain);
-        if (innerMap == null) {
-            return;
-        }
-
+    private @Nullable List<Map.Entry<CookieKey, StoredCookie>> collectStoredCookies(
+            Map<CookieKey, StoredCookie> innerMap, String path, boolean tls, boolean secure, boolean isExactMatch,
+            @Nullable List<Map.Entry<CookieKey, StoredCookie>> out) {
         for (Map.Entry<CookieKey, StoredCookie> entry : innerMap.entrySet()) {
             CookieKey key = entry.getKey();
             StoredCookie storedCookie = entry.getValue();
@@ -478,9 +486,13 @@ public final class ThreadSafeCookieStore implements CookieStore {
                     && (isExactMatch || !storedCookie.hostOnly)
                     && pathsMatch(key.path, path)
                     && (tls || !storedCookie.cookie.isSecure() || (secure && !storedCookie.overTls))) {
+                if (out == null) {
+                    out = new ArrayList<>(4);
+                }
                 out.add(entry);
             }
         }
+        return out;
     }
 
     private void removeExpired() {
