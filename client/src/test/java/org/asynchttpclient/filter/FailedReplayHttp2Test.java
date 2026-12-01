@@ -41,12 +41,14 @@ import io.netty.pkitesting.CertificateBuilder;
 import io.netty.pkitesting.X509Bundle;
 import io.netty.util.ReferenceCountUtil;
 import org.asynchttpclient.AsyncHttpClient;
+import org.asynchttpclient.exception.FilterException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.io.File;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.util.concurrent.ExecutionException;
@@ -72,7 +74,7 @@ public class FailedReplayHttp2Test {
     private Channel serverChannel;
     private SslContext serverSslCtx;
     private int serverPort;
-    // The server deletes it once it has received the request body, before it answers with a 307.
+    // The client deletes it once the 307 arrives.
     private volatile File body;
 
     @BeforeEach
@@ -101,7 +103,7 @@ public class FailedReplayHttp2Test {
                                 .addLast(new Http2MultiplexHandler(new ChannelInitializer<Http2StreamChannel>() {
                                     @Override
                                     protected void initChannel(Http2StreamChannel streamCh) {
-                                        streamCh.pipeline().addLast(new DeletingRedirectHandler());
+                                        streamCh.pipeline().addLast(new RedirectHandler());
                                     }
                                 }));
                     }
@@ -137,11 +139,27 @@ public class FailedReplayHttp2Test {
                         : ctx;
             }
         };
+        // The server could see the end of the body before the client closed the file, which Windows refuses to
+        // delete while it is open. Response filters run after the last write of the body has closed it.
+        ResponseFilter deleteBodyOnRedirect = new ResponseFilter() {
+            @Override
+            public <T> FilterContext<T> filter(FilterContext<T> ctx) throws FilterException {
+                if (ctx.getResponseStatus() != null && ctx.getResponseStatus().getStatusCode() == 307) {
+                    try {
+                        Files.delete(body.toPath());
+                    } catch (IOException e) {
+                        throw new FilterException("Could not delete the request body", e);
+                    }
+                }
+                return ctx;
+            }
+        };
 
         try (AsyncHttpClient client = asyncHttpClient(config()
                 .setUseInsecureTrustManager(true)
                 .setHttp2Enabled(true)
                 .setFollowRedirect(true)
+                .addResponseFilter(deleteBodyOnRedirect)
                 .addIOExceptionFilter(replayOnce))) {
             String base = "https://localhost:" + serverPort;
             // The redirect refuses to resend the missing file with an IOException, which the filter replays.
@@ -155,8 +173,8 @@ public class FailedReplayHttp2Test {
         }
     }
 
-    /** Deletes the body file once a request on /redirect has ended, then answers with a 307. Answers 200 otherwise. */
-    private final class DeletingRedirectHandler extends SimpleChannelInboundHandler<Http2StreamFrame> {
+    /** Answers a request on /redirect with a 307 once it has ended, and 200 otherwise. */
+    private final class RedirectHandler extends SimpleChannelInboundHandler<Http2StreamFrame> {
 
         private boolean redirect;
 
@@ -176,7 +194,6 @@ public class FailedReplayHttp2Test {
                 return;
             }
             if (redirect) {
-                Files.delete(body.toPath());
                 ctx.write(new DefaultHttp2HeadersFrame(new DefaultHttp2Headers().status("307").set("location", "/target"),
                         false));
                 ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.copiedBuffer("moved", US_ASCII), true));
