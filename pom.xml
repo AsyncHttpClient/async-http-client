@@ -47,13 +47,13 @@
         <netty.version>4.2.21.Final</netty.version>
         <brotli4j.version>1.24.0</brotli4j.version>
         <slf4j.version>2.0.20</slf4j.version>
-        <zstd-jni.version>1.5.7-26</zstd-jni.version>
-        <logback.version>1.6.6</logback.version>
+        <zstd-jni.version>1.6.0-1</zstd-jni.version>
+        <logback.version>1.6.8</logback.version>
         <jetbrains-annotations.version>26.1.0</jetbrains-annotations.version>
         <testcontainers.version>2.0.5</testcontainers.version>
 
         <!-- Versions with JDK-specific overrides in profiles below -->
-        <junit-bom.version>5.14.4</junit-bom.version>
+        <junit-bom.version>5.14.5</junit-bom.version>
         <errorprone.version>2.31.0</errorprone.version>
         <nullaway.version>0.12.6</nullaway.version>
     </properties>
