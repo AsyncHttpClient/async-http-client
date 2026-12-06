@@ -18,7 +18,7 @@ package org.asynchttpclient.netty.handler;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.http.HttpHeaderValues;
@@ -27,9 +27,11 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.WebSocket08FrameDecoder;
 import io.netty.handler.codec.http.websocketx.WebSocketCloseStatus;
+import io.netty.handler.codec.http.websocketx.WebSocketDecoderConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
-import io.netty.util.ReferenceCountUtil;
+import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.ScheduledFuture;
 import org.asynchttpclient.AsyncHandler.State;
 import org.asynchttpclient.AsyncHttpClientConfig;
@@ -60,6 +62,7 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
 
     // How long the server gets to close the connection after a 1009, before the client closes it itself.
     private static final long CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 10;
+    private static final AttributeKey<Boolean> CLOSING_WITH_MESSAGE_TOO_BIG = AttributeKey.valueOf("closingWithMessageTooBig");
 
     public WebSocketHandler(AsyncHttpClientConfig config, ChannelManager channelManager, NettyRequestSender requestSender) {
         super(config, channelManager, requestSender);
@@ -156,7 +159,9 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
 
         } else if (e instanceof WebSocketFrame) {
             if (isClosingWithMessageTooBig(channel)) {
-                // Decoded from what the decoder already held when the 1009 was sent.
+                if (e instanceof CloseWebSocketFrame) {
+                    getNettyWebSocket(future).handleFrame((CloseWebSocketFrame) e);
+                }
                 return;
             }
             WebSocketFrame frame = (WebSocketFrame) e;
@@ -186,7 +191,8 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
         if (isClosingWithMessageTooBig(ctx.channel())) {
             // The listener already got onError for the 1009, and gets onClose once the connection is closed.
             logger.debug("Exception while closing with 1009 on channel {}", ctx.channel(), cause);
-            if (!tooBig) {
+            // Closing on a bad frame would leave the server's input unread.
+            if (!(cause instanceof DecoderException)) {
                 Channels.silentlyCloseChannel(ctx.channel());
             }
             return;
@@ -199,24 +205,36 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
     }
 
     private static boolean isClosingWithMessageTooBig(Channel channel) {
-        return channel.pipeline().get(DiscardInbound.class) != null;
+        return channel.hasAttr(CLOSING_WITH_MESSAGE_TOO_BIG);
     }
 
     /**
      * Sends the 1009 and leaves closing the connection to the server, as RFC 6455 section 7.1.1 asks of a client,
-     * discarding what the server still sends until then. Closing it here instead would leave that input unread, so
-     * the connection would be reset, and the server could lose the close frame and report 1006.
+     * discarding what the server still sends until then except its close frame. Closing it here instead would leave
+     * that input unread, so the connection would be reset, and the server could lose the close frame and report 1006.
+     * The connection keeps its permit until it is closed.
      */
     private void closeWithMessageTooBig(ChannelHandlerContext ctx, Throwable e) {
-        ctx.pipeline().addBefore(WS_DECODER_HANDLER, null, new DiscardInbound());
         Channel channel = ctx.channel();
+        channel.attr(CLOSING_WITH_MESSAGE_TOO_BIG).set(Boolean.TRUE);
         ctx.writeAndFlush(new CloseWebSocketFrame(WebSocketCloseStatus.MESSAGE_TOO_BIG));
         ScheduledFuture<?> forceClose = ctx.executor().schedule(() -> Channels.silentlyCloseChannel(channel),
                 CLOSE_HANDSHAKE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         channel.closeFuture().addListener(f -> forceClose.cancel(false));
-        // As abort() does: a listener that connects again from onError must not be refused this connection's permit.
-        Channels.releasePermit(channel);
+        notifyMessageTooBig(channel, e);
 
+        // The current decoder would answer a bad frame behind the message with a second close frame and close the
+        // connection. Replacing it hands the bytes it still holds to one that only throws.
+        ctx.pipeline().replace(WS_DECODER_HANDLER, WS_DECODER_HANDLER, new WebSocket08FrameDecoder(
+                WebSocketDecoderConfig.newBuilder()
+                        .expectMaskedFrames(false)
+                        .allowExtensions(config.isEnableWebSocketCompression())
+                        .maxFramePayloadLength(config.getWebSocketMaxFrameSize())
+                        .closeOnProtocolViolation(false)
+                        .build()));
+    }
+
+    private void notifyMessageTooBig(Channel channel, Throwable e) {
         Object attribute = Channels.getAttribute(channel);
         if (!(attribute instanceof NettyResponseFuture<?>)) {
             return;
@@ -239,13 +257,6 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
             }
         } catch (Throwable t) {
             logger.error("onError", t);
-        }
-    }
-
-    private static final class DiscardInbound extends ChannelInboundHandlerAdapter {
-        @Override
-        public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            ReferenceCountUtil.release(msg);
         }
     }
 

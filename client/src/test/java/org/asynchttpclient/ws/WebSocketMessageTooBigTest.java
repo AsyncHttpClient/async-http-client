@@ -19,6 +19,7 @@ import io.netty.handler.codec.TooLongFrameException;
 import org.asynchttpclient.AsyncHttpClient;
 import org.asynchttpclient.ListenableFuture;
 import org.asynchttpclient.Response;
+import org.asynchttpclient.exception.TooManyConnectionsException;
 import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.eclipse.jetty.servlet.ServletContextHandler;
 import org.eclipse.jetty.websocket.api.Session;
@@ -34,6 +35,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -100,8 +102,8 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
 
     /**
      * Frames the decoder already holds behind the message are not delivered after onError, the WebSocket refuses
-     * sends once the 1009 is out, a listener connecting again from onError gets this connection's permit, and a frame
-     * the decoder refuses while the client waits for the server to close ends the WebSocket once, with onClose.
+     * sends once the 1009 is out, the connection keeps its permit until it is closed, and a frame the decoder refuses
+     * while the client waits for the server to close gets no second close frame and ends the WebSocket once.
      */
     @Test
     @Timeout(unit = TimeUnit.MILLISECONDS, value = 30000)
@@ -118,7 +120,9 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
                     // A reserved opcode, which the decoder refuses with an exception of its own.
                     frames.write(frame(0x83, new byte[0]));
                     socket.getOutputStream().write(frames.toByteArray());
-                    return readCloseCode(socket.getInputStream());
+                    int code = readCloseCode(socket.getInputStream());
+                    assertClientWaits(socket);
+                    return code;
                 } catch (IOException e) {
                     throw new IllegalStateException(e);
                 }
@@ -129,6 +133,7 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
             AtomicInteger closes = new AtomicInteger();
             AtomicBoolean openAfterError = new AtomicBoolean(true);
             CompletableFuture<Boolean> sendAfterErrorFailed = new CompletableFuture<>();
+            CompletableFuture<ListenableFuture<Response>> refused = new CompletableFuture<>();
             CompletableFuture<ListenableFuture<Response>> next = new CompletableFuture<>();
             CompletableFuture<Integer> closed = new CompletableFuture<>();
             try (AsyncHttpClient client = asyncHttpClient(config().setWebSocketMaxBufferSize(64).setMaxConnections(1))) {
@@ -152,19 +157,22 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
                                 errors.incrementAndGet();
                                 openAfterError.set(webSocket.isOpen());
                                 webSocket.sendTextFrame("late").addListener(f -> sendAfterErrorFailed.complete(!f.isSuccess()));
-                                next.complete(client.prepareGet("http://localhost:" + port1 + '/').execute());
+                                refused.complete(client.prepareGet("http://localhost:" + port1 + '/').execute());
                             }
 
                             @Override
                             public void onClose(WebSocket websocket, int code, String reason) {
                                 closes.incrementAndGet();
+                                next.complete(client.prepareGet("http://localhost:" + port1 + '/').execute());
                                 closed.complete(code);
                             }
                         }).build()).get(10, TimeUnit.SECONDS);
 
                 assertEquals(1009, clientCloseCode.get(10, TimeUnit.SECONDS));
                 assertEquals(1006, closed.get(10, TimeUnit.SECONDS));
-                // Not refused for the permit of the connection that failed.
+                ExecutionException thrown = assertThrows(ExecutionException.class,
+                        () -> refused.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS));
+                assertInstanceOf(TooManyConnectionsException.class, thrown.getCause());
                 next.get(10, TimeUnit.SECONDS).get(10, TimeUnit.SECONDS);
                 assertTrue(sendAfterErrorFailed.get(10, TimeUnit.SECONDS), "a frame was sent after the close frame");
             }
@@ -242,6 +250,52 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
         }
     }
 
+    @Test
+    @Timeout(unit = TimeUnit.MILLISECONDS, value = 30000)
+    public void theServerCloseFrameEndsTheWaitWithItsCode() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            CompletableFuture<Integer> clientCloseCode = CompletableFuture.supplyAsync(() -> {
+                try (Socket socket = server.accept()) {
+                    upgrade(socket, new byte[0]);
+                    readFrame(socket.getInputStream());
+                    socket.getOutputStream().write(tooBigMessage());
+                    int code = readCloseCode(socket.getInputStream());
+                    // Echoes the 1009 and leaves closing the connection to the client.
+                    socket.getOutputStream().write(frame(0x88, new byte[]{0x03, (byte) 0xF1}));
+                    while (socket.getInputStream().read() >= 0) {
+                        // Nothing else is expected.
+                    }
+                    return code;
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+
+            CompletableFuture<Integer> closed = new CompletableFuture<>();
+            try (AsyncHttpClient client = asyncHttpClient(config().setWebSocketMaxBufferSize(64))) {
+                client.prepareGet("ws://127.0.0.1:" + server.getLocalPort() + '/').execute(new WebSocketUpgradeHandler.Builder()
+                        .addWebSocketListener(new WebSocketListener() {
+                            @Override
+                            public void onOpen(WebSocket websocket) {
+                                websocket.sendTextFrame("ready");
+                            }
+
+                            @Override
+                            public void onClose(WebSocket websocket, int code, String reason) {
+                                closed.complete(code);
+                            }
+
+                            @Override
+                            public void onError(Throwable t) {
+                            }
+                        }).build()).get(10, TimeUnit.SECONDS);
+
+                assertEquals(1009, closed.get(10, TimeUnit.SECONDS));
+                assertEquals(1009, clientCloseCode.get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
     /** Answers the upgrade request on {@code socket} and writes {@code frames} in the same write. */
     private static void upgrade(Socket socket, byte[] frames) throws IOException {
         InputStream in = socket.getInputStream();
@@ -301,6 +355,12 @@ public class WebSocketMessageTooBigTest extends AbstractBasicWebSocketTest {
                 return ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
             }
         }
+    }
+
+    /** Fails if the client sends anything else or closes the connection within half a second. */
+    private static void assertClientWaits(Socket socket) throws IOException {
+        socket.setSoTimeout(500);
+        assertThrows(SocketTimeoutException.class, () -> socket.getInputStream().read());
     }
 
     private static void readFrame(InputStream in) throws IOException {
