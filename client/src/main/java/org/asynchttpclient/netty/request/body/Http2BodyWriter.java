@@ -126,6 +126,7 @@ final class Http2BodyWriter {
     // writer until written; released by finish() if still set when the pump ends.
     private ByteBuf pending;
     private boolean done;
+    private boolean sourceClosed;
 
     // flush() can synchronously fire channelWritabilityChanged. Prevent that callback from re-entering the
     // pump, and remember permanently once the terminal frame has been emitted so later callbacks cannot write
@@ -254,6 +255,8 @@ final class Http2BodyWriter {
                 // First iteration (toWrite == null): nothing written yet, loop to read the second chunk.
             }
         } catch (Throwable t) {
+            // Released before the request fails, so that whoever learns of the failure can delete a file body.
+            closeSource();
             future.abort(t);
             finish(t);
         } finally {
@@ -313,11 +316,7 @@ final class Http2BodyWriter {
             resumeHandler = null;
         }
 
-        try {
-            source.close();
-        } catch (Throwable t) {
-            LOGGER.warn("Failed to close HTTP/2 request body source", t);
-        }
+        closeSource();
 
         if (cause != null) {
             LOGGER.debug("HTTP/2 request body streaming failed; closing stream", cause);
@@ -325,6 +324,18 @@ final class Http2BodyWriter {
             // fires channelInactive -> Http2Handler.handleChannelInactive -> streamFailed, which aborts this
             // stream's future without disturbing sibling multiplexed streams.
             channel.close();
+        }
+    }
+
+    private void closeSource() {
+        if (sourceClosed) {
+            return;
+        }
+        sourceClosed = true;
+        try {
+            source.close();
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to close HTTP/2 request body source", t);
         }
     }
 
