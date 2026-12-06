@@ -22,6 +22,7 @@ import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.AsyncHttpClient;
 import org.asynchttpclient.ListenableFuture;
 import org.asynchttpclient.Response;
+import org.asynchttpclient.exception.FilterException;
 import org.eclipse.jetty.server.Request;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
@@ -53,7 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  */
 public class FailedReplayTest extends AbstractBasicTest {
 
-    // The handler deletes it once it has read the request body, before it answers with a 307.
+    // The client deletes it once the 307 arrives.
     private volatile File body;
 
     @Override
@@ -88,7 +89,6 @@ public class FailedReplayTest extends AbstractBasicTest {
                 baseRequest.setHandled(true);
                 request.getInputStream().readAllBytes();
                 if ("/redirect".equals(target)) {
-                    Files.delete(body.toPath());
                     response.setStatus(307);
                     response.setHeader("Location", "/target");
                 } else {
@@ -111,12 +111,28 @@ public class FailedReplayTest extends AbstractBasicTest {
                         : ctx;
             }
         };
+        // The server could see the end of the body before the client closed the file, which Windows refuses to
+        // delete while it is open. Response filters run after the last write of the body has closed it.
+        ResponseFilter deleteBodyOnRedirect = new ResponseFilter() {
+            @Override
+            public <T> FilterContext<T> filter(FilterContext<T> ctx) throws FilterException {
+                if (ctx.getResponseStatus() != null && ctx.getResponseStatus().getStatusCode() == 307) {
+                    try {
+                        Files.delete(body.toPath());
+                    } catch (IOException e) {
+                        throw new FilterException("Could not delete the request body", e);
+                    }
+                }
+                return ctx;
+            }
+        };
 
         // One connection: the request sent from onThrowable needs the permit of the one the replay came from.
         try (AsyncHttpClient client = asyncHttpClient(config()
                 .setUseInsecureTrustManager(true)
                 .setFollowRedirect(true)
                 .setMaxConnections(1)
+                .addResponseFilter(deleteBodyOnRedirect)
                 .addIOExceptionFilter(replayOnce))) {
             String base = "https://localhost:" + port1;
             CompletableFuture<ListenableFuture<Response>> next = new CompletableFuture<>();
