@@ -275,6 +275,7 @@ public class Http2BodyWriterTest {
         NettyResponseFuture<?> future = new NettyResponseFuture<>(null, handler, null, 0, null, null, null);
         IOException failure = new IOException("read failed");
         AtomicInteger closed = new AtomicInteger();
+        Runnable onClose = mock(Runnable.class);
 
         Http2BodyWriter.start(channel, new Http2BodyWriter.ChunkSource() {
             private boolean first = true;
@@ -291,12 +292,15 @@ public class Http2BodyWriterTest {
             @Override
             public void close() {
                 closed.incrementAndGet();
+                onClose.run();
             }
         }, future);
 
         assertTrue(future.isDone());
         assertEquals(1, closed.get());
-        InOrder order = inOrder(handler, channel);
+        // The source is released before the request fails, so that whoever learns of the failure can delete a file.
+        InOrder order = inOrder(onClose, handler, channel);
+        order.verify(onClose).run();
         order.verify(handler).onThrowable(failure);
         order.verify(channel).close();
     }
