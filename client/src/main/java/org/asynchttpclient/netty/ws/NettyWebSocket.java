@@ -226,6 +226,15 @@ public final class NettyWebSocket implements WebSocket {
         return ready;
     }
 
+    /**
+     * Refuses further sends once the client has sent a close frame of its own and waits for the server to close the
+     * connection, and drops the frames buffered for a WebSocket that will not open.
+     */
+    public void markClosing() {
+        closing = true;
+        releaseBufferedFrames();
+    }
+
     public void bufferFrame(WebSocketFrame frame) {
         if (bufferedFrames == null) {
             bufferedFrames = new ArrayList<>(1);
