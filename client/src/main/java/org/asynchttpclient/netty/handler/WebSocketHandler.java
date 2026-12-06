@@ -18,6 +18,7 @@ package org.asynchttpclient.netty.handler;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.http.HttpHeaderValues;
@@ -28,6 +29,8 @@ import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.websocketx.CloseWebSocketFrame;
 import io.netty.handler.codec.http.websocketx.WebSocketCloseStatus;
 import io.netty.handler.codec.http.websocketx.WebSocketFrame;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.ScheduledFuture;
 import org.asynchttpclient.AsyncHandler.State;
 import org.asynchttpclient.AsyncHttpClientConfig;
 import org.asynchttpclient.HttpResponseStatus;
@@ -40,6 +43,7 @@ import org.asynchttpclient.netty.ws.NettyWebSocket;
 import org.asynchttpclient.ws.WebSocketUpgradeHandler;
 
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 import static io.netty.handler.codec.http.HttpHeaderNames.CONNECTION;
 import static io.netty.handler.codec.http.HttpHeaderNames.SEC_WEBSOCKET_ACCEPT;
@@ -53,6 +57,9 @@ import static org.asynchttpclient.ws.WebSocketUtils.getAcceptKey;
 
 @Sharable
 public final class WebSocketHandler extends AsyncHttpClientHandler {
+
+    // How long the server gets to close the connection after a 1009, before the client closes it itself.
+    private static final long CLOSE_HANDSHAKE_TIMEOUT_SECONDS = 10;
 
     public WebSocketHandler(AsyncHttpClientConfig config, ChannelManager channelManager, NettyRequestSender requestSender) {
         super(config, channelManager, requestSender);
@@ -92,6 +99,10 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
         final NettyWebSocket webSocket = new NettyWebSocket(channel, responseHeaders);
         handler.setWebSocket(webSocket);
         channelManager.upgradePipelineForWebSockets(channel.pipeline());
+        if (future.isDone()) {
+            // A message too big came along with the upgrade response and failed the upgrade.
+            return;
+        }
 
         // We don't need to synchronize as replacing the "ws-decoder" will
         // process using the same thread.
@@ -144,6 +155,10 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
             }
 
         } else if (e instanceof WebSocketFrame) {
+            if (isClosingWithMessageTooBig(channel)) {
+                // Decoded from what the decoder already held when the 1009 was sent.
+                return;
+            }
             WebSocketFrame frame = (WebSocketFrame) e;
             NettyWebSocket webSocket = getNettyWebSocket(future);
             // retain because we might buffer the frame
@@ -164,13 +179,74 @@ public final class WebSocketHandler extends AsyncHttpClientHandler {
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable e) {
         // RFC 6455 section 7.4.1: 1009 for a message too big to process, whether the aggregator refused it or the
-        // inflater did. Queued before the close below.
+        // inflater did.
         Throwable cause = getCause(e);
-        if ((cause instanceof TooLongFrameException && ctx.pipeline().get(WS_FRAME_AGGREGATOR) != null)
-                || (cause instanceof DecompressionException && ctx.pipeline().get(WS_DECODER_HANDLER) != null)) {
-            ctx.writeAndFlush(new CloseWebSocketFrame(WebSocketCloseStatus.MESSAGE_TOO_BIG));
+        boolean tooBig = (cause instanceof TooLongFrameException && ctx.pipeline().get(WS_FRAME_AGGREGATOR) != null)
+                || (cause instanceof DecompressionException && ctx.pipeline().get(WS_DECODER_HANDLER) != null);
+        if (isClosingWithMessageTooBig(ctx.channel())) {
+            // The listener already got onError for the 1009, and gets onClose once the connection is closed.
+            logger.debug("Exception while closing with 1009 on channel {}", ctx.channel(), cause);
+            if (!tooBig) {
+                Channels.silentlyCloseChannel(ctx.channel());
+            }
+            return;
+        }
+        if (tooBig) {
+            closeWithMessageTooBig(ctx, e);
+            return;
         }
         super.exceptionCaught(ctx, e);
+    }
+
+    private static boolean isClosingWithMessageTooBig(Channel channel) {
+        return channel.pipeline().get(DiscardInbound.class) != null;
+    }
+
+    /**
+     * Sends the 1009 and leaves closing the connection to the server, as RFC 6455 section 7.1.1 asks of a client,
+     * discarding what the server still sends until then. Closing it here instead would leave that input unread, so
+     * the connection would be reset, and the server could lose the close frame and report 1006.
+     */
+    private void closeWithMessageTooBig(ChannelHandlerContext ctx, Throwable e) {
+        ctx.pipeline().addBefore(WS_DECODER_HANDLER, null, new DiscardInbound());
+        Channel channel = ctx.channel();
+        ctx.writeAndFlush(new CloseWebSocketFrame(WebSocketCloseStatus.MESSAGE_TOO_BIG));
+        ScheduledFuture<?> forceClose = ctx.executor().schedule(() -> Channels.silentlyCloseChannel(channel),
+                CLOSE_HANDSHAKE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        channel.closeFuture().addListener(f -> forceClose.cancel(false));
+        // As abort() does: a listener that connects again from onError must not be refused this connection's permit.
+        Channels.releasePermit(channel);
+
+        Object attribute = Channels.getAttribute(channel);
+        if (!(attribute instanceof NettyResponseFuture<?>)) {
+            return;
+        }
+        NettyResponseFuture<?> future = (NettyResponseFuture<?>) attribute;
+        logger.warn("onError", e);
+        try {
+            NettyWebSocket webSocket = getNettyWebSocket(future);
+            if (webSocket != null) {
+                webSocket.markClosing();
+            }
+            if (!future.isDone()) {
+                // The message came along with the upgrade response, before onOpen: the upgrade fails instead, and
+                // upgrade() does not open the WebSocket. As for any upgrade that fails, the listeners get onError and
+                // no onClose.
+                future.abort(e);
+                Channels.setDiscard(channel);
+            } else if (webSocket != null) {
+                webSocket.onError(e);
+            }
+        } catch (Throwable t) {
+            logger.error("onError", t);
+        }
+    }
+
+    private static final class DiscardInbound extends ChannelInboundHandlerAdapter {
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ReferenceCountUtil.release(msg);
+        }
     }
 
     @Override
