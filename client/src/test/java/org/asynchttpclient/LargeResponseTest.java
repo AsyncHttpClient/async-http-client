@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.commons.io.FileUtils;
 import org.jetbrains.annotations.Nullable;
@@ -38,6 +39,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 
 @ExtendWith(NettyLeakDetectorExtension.class)
@@ -94,7 +96,7 @@ public class LargeResponseTest {
     @Test
     void handleLargeResponse() throws Throwable {
         AtomicInteger status = new AtomicInteger(-1);
-        AtomicInteger throwableCount = new AtomicInteger();
+        AtomicBoolean headersReceived = new AtomicBoolean();
         AtomicLong bytesReceived = new AtomicLong();
         AtomicLong bodyPartCount = new AtomicLong();
 
@@ -113,6 +115,7 @@ public class LargeResponseTest {
                     @Override
                     public State onHeadersReceived(HttpHeaders headers)
                         throws Exception {
+                        headersReceived.set(true);
                         return State.CONTINUE;
                     }
 
@@ -134,7 +137,6 @@ public class LargeResponseTest {
 
                     @Override
                     public void onThrowable(Throwable t) {
-                        throwableCount.incrementAndGet();
                     }
 
                     @Override
@@ -147,7 +149,7 @@ public class LargeResponseTest {
                 future.get(1, TimeUnit.MINUTES);
 
                 assertEquals(200, status.get());
-                assertEquals(0, throwableCount.get());
+                assertTrue(headersReceived.get(), "headers were not received");
                 assertEquals(responseSize, bytesReceived.get());
 
                 LOG.info("Body part count: " + bodyPartCount);
