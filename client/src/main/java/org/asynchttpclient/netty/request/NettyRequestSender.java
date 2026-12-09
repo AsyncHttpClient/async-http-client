@@ -75,6 +75,7 @@ import org.asynchttpclient.netty.channel.FailedIpCooldownHolder;
 import org.asynchttpclient.netty.channel.LeastConnectionsAddressSelector;
 import org.asynchttpclient.netty.channel.NettyChannelConnector;
 import org.asynchttpclient.netty.channel.NettyConnectListener;
+import org.asynchttpclient.netty.channel.NoopConnectionSemaphore;
 import org.asynchttpclient.netty.channel.RoundRobinAddressSelector;
 import org.asynchttpclient.netty.channel.RoundRobinPartitionKey;
 import org.asynchttpclient.netty.handler.Http2ContentDecompressor;
@@ -134,7 +135,8 @@ public final class NettyRequestSender {
 
     private final AsyncHttpClientConfig config;
     private final ChannelManager channelManager;
-    private final ConnectionSemaphore connectionSemaphore;
+    // Null when the limit is the built-in no-op: a new connection then takes and binds no permit.
+    private final @Nullable ConnectionSemaphore connectionSemaphore;
     private final Timer nettyTimer;
     private final AsyncHttpClientState clientState;
     private final NettyRequestFactory requestFactory;
@@ -148,9 +150,7 @@ public final class NettyRequestSender {
     public NettyRequestSender(AsyncHttpClientConfig config, ChannelManager channelManager, Timer nettyTimer, AsyncHttpClientState clientState) {
         this.config = config;
         this.channelManager = channelManager;
-        connectionSemaphore = config.getConnectionSemaphoreFactory() == null
-                ? new DefaultConnectionSemaphoreFactory().newConnectionSemaphore(config)
-                : config.getConnectionSemaphoreFactory().newConnectionSemaphore(config);
+        connectionSemaphore = newConnectionSemaphore(config);
         this.nettyTimer = nettyTimer;
         this.clientState = clientState;
         requestFactory = new NettyRequestFactory(config);
@@ -617,7 +617,9 @@ public final class NettyRequestSender {
                 // acquireFreeChannelTimeout would stall every other connection it serves (and the permit
                 // may be released only by a task queued on this same loop). Off the loop — the initial
                 // execute() on the caller thread — keep the configured blocking wait.
-                future.acquirePartitionLockLazily(isOnEventLoop());
+                if (connectionSemaphore != null) {
+                    future.acquirePartitionLockLazily(isOnEventLoop());
+                }
             } catch (IOException semaphoreException) {
                 // The per-host permit is exhausted, but a sibling request may be establishing an HTTP/2
                 // connection to this origin we can multiplex onto (stream reuse needs no permit). Reuse one
@@ -1743,6 +1745,14 @@ public final class NettyRequestSender {
             h2Channel = channelManager.pollHttp2SiblingConnection(((RoundRobinPartitionKey) h2Key).getBaseKey());
         }
         return h2Channel;
+    }
+
+    static @Nullable ConnectionSemaphore newConnectionSemaphore(AsyncHttpClientConfig config) {
+        ConnectionSemaphore semaphore = config.getConnectionSemaphoreFactory() == null
+                ? new DefaultConnectionSemaphoreFactory().newConnectionSemaphore(config)
+                : config.getConnectionSemaphoreFactory().newConnectionSemaphore(config);
+        // Exactly the built-in class: a subclass may override acquire or release.
+        return semaphore.getClass() == NoopConnectionSemaphore.class ? null : semaphore;
     }
 
     private boolean isOnEventLoop() {
