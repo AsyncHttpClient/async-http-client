@@ -248,19 +248,11 @@ public class ProxyUnauthorized407Interceptor {
                 try {
                     kerberosProxyChallenge(proxyRealm, proxyServer, requestHeaders);
                 } catch (SpnegoEngineException e) {
-                    String ntlmHeader2 = getHeaderWithPrefix(proxyAuthHeaders, "NTLM");
-                    if (ntlmHeader2 != null) {
-                        LOGGER.warn("Kerberos/Spnego proxy auth failed, proceeding with NTLM");
-                        ntlmProxyChallenge(ntlmHeader2, requestHeaders, proxyRealm, future);
-                        Realm newNtlmRealm2 = realm(proxyRealm)
-                                .setScheme(AuthScheme.NTLM)
-                                .setUsePreemptiveAuth(true)
-                                .build();
-                        future.setProxyRealm(newNtlmRealm2);
-                    } else {
-                        requestSender.abort(channel, future, e);
-                        return false;
-                    }
+                    // Same as the origin 401: a Negotiate proxy realm does not fall back to the NTLM
+                    // challenge offered next to it, which would hand the proxy a response derived from the
+                    // realm's password over a nonce it chose.
+                    requestSender.abort(channel, future, e);
+                    return false;
                 }
                 break;
             case SCRAM_SHA_256:
