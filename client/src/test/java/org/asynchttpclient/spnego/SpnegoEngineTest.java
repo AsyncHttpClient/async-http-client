@@ -15,9 +15,19 @@
  */
 package org.asynchttpclient.spnego;
 
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.io.FileUtils;
 import org.apache.kerby.kerberos.kerb.server.SimpleKdcServer;
 import org.asynchttpclient.AbstractBasicTest;
+import org.asynchttpclient.AsyncHttpClient;
+import org.asynchttpclient.Realm;
+import org.asynchttpclient.Realm.AuthScheme;
+import org.asynchttpclient.Response;
+import org.asynchttpclient.proxy.ProxyServer;
+import org.eclipse.jetty.server.Request;
+import org.eclipse.jetty.server.handler.AbstractHandler;
+import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -25,13 +35,29 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.asynchttpclient.Dsl.asyncHttpClient;
+import static org.asynchttpclient.Dsl.config;
+import static org.asynchttpclient.Dsl.proxyServer;
+import static org.asynchttpclient.Dsl.realm;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class SpnegoEngineTest extends AbstractBasicTest {
+    private static final String NTLM_TYPE_1 = "TlRMTVNTUAAB";
+    private static final String NTLM_TYPE_2 = "TlRMTVNTUAACAAAAAAAAACgAAAABggAAU3J2Tm9uY2UAAAAAAAAAAA==";
+
+    private final Queue<String> originCredentials = new ConcurrentLinkedQueue<>();
+    private final Queue<String> proxyCredentials = new ConcurrentLinkedQueue<>();
+
     private SimpleKdcServer kerbyServer;
 
     private String basedir;
@@ -182,6 +208,78 @@ public class SpnegoEngineTest extends AbstractBasicTest {
         }
     }
 
+    /**
+     * Answers every request with both a Negotiate and an NTLM challenge, and drives an NTLM handshake it is
+     * offered one more round, so a client that switched schemes goes on to put a response over the challenge
+     * below on the wire.
+     */
+    @Override
+    public AbstractHandler configureHandler() {
+        return new AbstractHandler() {
+            @Override
+            public void handle(String target, Request baseRequest, HttpServletRequest request,
+                               HttpServletResponse response) {
+                boolean proxied = "/proxied".equals(target);
+                String header = proxied ? "Proxy-Authenticate" : "WWW-Authenticate";
+                int status = proxied ? HttpServletResponse.SC_PROXY_AUTHENTICATION_REQUIRED
+                        : HttpServletResponse.SC_UNAUTHORIZED;
+                String credentials = request.getHeader(proxied ? "Proxy-Authorization" : "Authorization");
+
+                if (credentials == null) {
+                    response.setStatus(status);
+                    response.addHeader(header, "Negotiate");
+                    response.addHeader(header, "NTLM");
+                } else {
+                    (proxied ? proxyCredentials : originCredentials).add(credentials);
+                    if (credentials.startsWith("NTLM " + NTLM_TYPE_1)) {
+                        response.setStatus(status);
+                        response.addHeader(header, "NTLM " + NTLM_TYPE_2);
+                    }
+                }
+                response.setContentLength(0);
+                baseRequest.setHandled(true);
+            }
+        };
+    }
+
+    private static Realm.Builder negotiateRealm() {
+        // The password is wrong, so minting the Negotiate token fails against the KDC above.
+        return realm(AuthScheme.SPNEGO, "alice", "wrong password")
+                .setServicePrincipalName("bob")
+                .setRealmName("service.ws.apache.org")
+                .setLoginContextName("alice");
+    }
+
+    private static @Nullable Throwable failureOf(Future<Response> future) throws Exception {
+        try {
+            future.get(TIMEOUT, SECONDS);
+            return null;
+        } catch (ExecutionException e) {
+            return e.getCause();
+        }
+    }
+
+    @Test
+    public void negotiateRealmDoesNotAnswer401WithNtlm() throws Exception {
+        try (AsyncHttpClient client = asyncHttpClient(config().setRealm(negotiateRealm()))) {
+            Throwable failure = failureOf(client.prepareGet(getTargetUrl()).execute());
+            assertTrue(originCredentials.isEmpty(), () -> "answered the 401 with " + originCredentials);
+            assertInstanceOf(SpnegoEngineException.class, failure);
+        }
+    }
+
+    @Test
+    public void negotiateProxyRealmDoesNotAnswer407WithNtlm() throws Exception {
+        ProxyServer proxy = proxyServer("localhost", port2).setRealm(negotiateRealm()).build();
+        try (AsyncHttpClient client = asyncHttpClient()) {
+            Throwable failure = failureOf(client.prepareGet("http://localhost:" + port1 + "/proxied")
+                    .setProxyServer(proxy)
+                    .execute());
+            assertTrue(proxyCredentials.isEmpty(), () -> "answered the 407 with " + proxyCredentials);
+            assertInstanceOf(SpnegoEngineException.class, failure);
+        }
+    }
+
     @AfterEach
     public void cleanup() throws Exception {
         if (kerbyServer != null) {
@@ -190,5 +288,7 @@ public class SpnegoEngineTest extends AbstractBasicTest {
         FileUtils.deleteQuietly(aliceKeytab);
         FileUtils.deleteQuietly(bobKeytab);
         FileUtils.deleteQuietly(loginConfig);
+        originCredentials.clear();
+        proxyCredentials.clear();
     }
 }

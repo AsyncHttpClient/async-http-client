@@ -212,19 +212,13 @@ public class Unauthorized401Interceptor {
                 try {
                     kerberosChallenge(realm, request, requestHeaders);
                 } catch (SpnegoEngineException e) {
-                    String ntlmHeader2 = getHeaderWithPrefix(wwwAuthHeaders, "NTLM");
-                    if (ntlmHeader2 != null) {
-                        LOGGER.warn("Kerberos/Spnego auth failed, proceeding with NTLM");
-                        ntlmChallenge(ntlmHeader2, requestHeaders, realm, future);
-                        Realm newNtlmRealm2 = realm(realm)
-                                .setScheme(AuthScheme.NTLM)
-                                .setUsePreemptiveAuth(true)
-                                .build();
-                        future.setRealm(newNtlmRealm2);
-                    } else {
-                        requestSender.abort(channel, future, e);
-                        return false;
-                    }
+                    // A realm the caller scoped to Negotiate must not answer the NTLM challenge a server
+                    // offers alongside it: NTLM puts a response derived from the realm's password over a
+                    // nonce the peer chose on the wire, which the Kerberos exchange never does, and it
+                    // leaves the peer unauthenticated. Minting the token is what failed, so the exchange
+                    // ends here whatever else was offered.
+                    requestSender.abort(channel, future, e);
+                    return false;
                 }
                 break;
             case SCRAM_SHA_256:
