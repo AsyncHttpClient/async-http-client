@@ -73,7 +73,13 @@ public class Http2ContentDecompressor extends ChannelInboundHandlerAdapter {
                     if (!keepEncodingHeader) {
                         headersFrame.headers().remove(HttpHeaderNames.CONTENT_ENCODING);
                     }
-                    headersFrame.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+                    if (!headersFrame.isEndStream()) {
+                        // Dropped because the declared length is the compressed one and no longer describes
+                        // the body the application will see. A frame that ends the stream carries no body to
+                        // decompress, so its length still describes this response and has to stay for the
+                        // framing check in Http2Handler.
+                        headersFrame.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+                    }
                 }
             }
             ctx.fireChannelRead(msg);

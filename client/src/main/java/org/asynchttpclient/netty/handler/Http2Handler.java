@@ -42,6 +42,7 @@ import org.asynchttpclient.netty.NettyResponseStatus;
 import org.asynchttpclient.netty.channel.ChannelManager;
 import org.asynchttpclient.netty.channel.Channels;
 import org.asynchttpclient.netty.request.NettyRequestSender;
+import org.asynchttpclient.util.HttpConstants;
 
 import java.io.IOException;
 import java.util.Map;
@@ -170,6 +171,19 @@ public final class Http2Handler extends AsyncHttpClientHandler {
             return;
         }
 
+        // RFC 9113 section 8.1.1: a response whose content length does not equal the sum of its DATA frame
+        // payload lengths is malformed, and a malformed response must be failed as a stream error. Netty's
+        // decoder keeps that running total and checks it on every DATA frame and on trailing HEADERS, so the
+        // case left over is a response that ends on this frame: nothing follows for it to count, and the
+        // declared length is a promise of content that never arrives. HTTP/1.1 cannot pass such a response
+        // off either, since the body is framed by the header there and the missing bytes end as a closed
+        // channel. Checked before the interceptor chain so a malformed response cannot drive a redirect,
+        // an auth retry or a CookieStore write.
+        if (headersFrame.isEndStream() && promisesContent(statusCode, future, responseHeaders)) {
+            throw new IOException("HTTP/2 response declared Content-Length "
+                    + responseHeaders.get(HttpHeaderNames.CONTENT_LENGTH) + " but carried no content");
+        }
+
         if (!interceptors.exitAfterIntercept(channel, future, handler, syntheticResponse, status, responseHeaders)) {
             // A 100 that the interceptor chain did not consume (no Expect/100-continue in flight) is still
             // interim and must not be delivered to the AsyncHandler as the final status — that would fire
@@ -275,6 +289,30 @@ public final class Http2Handler extends AsyncHttpClientHandler {
             headers.add(name, entry.getValue());
         }
         return headers;
+    }
+
+    /**
+     * Whether a response that ends on its HEADERS frame said it carries content. A length that does not
+     * describe this response's own content does not count: {@code Content-Length} in a response to HEAD is
+     * the length the same request would have returned as a GET (RFC 9110 section 9.3.2), and a 304 may repeat
+     * the header fields of the 200 it stands in for (RFC 9110 section 15.4.5). A 204 must not carry the header
+     * at all, so one that does is left alone rather than failed over. A value that is not a length promises
+     * nothing and is passed through like any other header AHC does not interpret.
+     */
+    private static boolean promisesContent(int statusCode, NettyResponseFuture<?> future, HttpHeaders headers) {
+        if (statusCode == HttpResponseStatus.NO_CONTENT.code() || statusCode == HttpResponseStatus.NOT_MODIFIED.code()
+                || HttpConstants.Methods.HEAD.equals(future.getCurrentRequest().getMethod())) {
+            return false;
+        }
+        String contentLength = headers.get(HttpHeaderNames.CONTENT_LENGTH);
+        if (contentLength == null) {
+            return false;
+        }
+        try {
+            return Long.parseLong(contentLength.trim()) > 0;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private static boolean isPermittedTrailingHeader(CharSequence name) {
