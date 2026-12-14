@@ -234,20 +234,31 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
 
     @Override
     public boolean cancel(boolean force) {
-        releasePartitionKeyLock();
-        cancelTimeouts();
-
-        if (IS_CANCELLED_FIELD.getAndSet(this, 1) != 0) {
+        // Claim the terminal state done()/abort() claim in terminateAndExit(), so exactly one of
+        // completion, abort and cancel notifies the handler. Checking isDone first and setting
+        // isCancelled afterwards would still let a cancel racing completion call onThrowable
+        // after onCompleted, and a cancel after completion must return false without notifying.
+        final Channel ch = channel;
+        if (!IS_DONE_FIELD.compareAndSet(this, 0, 1)) {
             return false;
         }
+        IS_CANCELLED_FIELD.set(this, 1);
 
+        releasePartitionKeyLock();
+        cancelTimeouts();
         NettyResponseBodyControl.complete(this);
         releaseRequestIfNotHandedToChannel();
 
-        final Channel ch = channel; //atomic read, so that it won't end up in TOCTOU
+        // A racing terminateAndExit() nulls the field, so close the channel captured before the
+        // claim as well as one attached since; attachChannel closes its own once isDone is set.
         if (ch != null) {
             Channels.setDiscard(ch);
             Channels.silentlyCloseChannel(ch);
+        }
+        final Channel attached = channel;
+        if (attached != null && attached != ch) {
+            Channels.setDiscard(attached);
+            Channels.silentlyCloseChannel(attached);
         }
 
         if (ON_THROWABLE_CALLED_FIELD.getAndSet(this, 1) == 0) {
