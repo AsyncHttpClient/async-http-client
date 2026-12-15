@@ -23,7 +23,12 @@ import org.asynchttpclient.netty.timeout.TimeoutsHolder;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -39,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -63,6 +69,79 @@ public class NettyResponseFutureTest {
         boolean result = nettyResponseFuture.cancel(false);
         assertFalse(result, "cancel should return false for an already cancelled Future");
         assertTrue(nettyResponseFuture.isCancelled(), "isCancelled should return true for a cancelled Future");
+    }
+
+    @Test
+    public void cancelAfterCompletionReturnsFalseAndDoesNotNotifyOnThrowable() throws Exception {
+        @SuppressWarnings("unchecked")
+        AsyncHandler<Object> asyncHandler = mock(AsyncHandler.class);
+        Object value = new Object();
+        when(asyncHandler.onCompleted()).thenReturn(value);
+        NettyResponseFuture<?> future = new NettyResponseFuture<>(null, asyncHandler, null, 3, null, null, null);
+
+        future.done();
+
+        assertFalse(future.cancel(true), "cancel should return false once the request has completed");
+        assertFalse(future.isCancelled(), "a completed Future must not become cancelled");
+        verify(asyncHandler, never()).onThrowable(any());
+        assertSame(value, future.get());
+    }
+
+    @Test
+    public void cancelAfterAbortReturnsFalseAndDoesNotNotifyOnThrowableAgain() {
+        AsyncHandler<?> asyncHandler = mock(AsyncHandler.class);
+        NettyResponseFuture<?> future = new NettyResponseFuture<>(null, asyncHandler, null, 3, null, null, null);
+        RuntimeException cause = new RuntimeException("abort");
+
+        future.abort(cause);
+
+        assertFalse(future.cancel(true), "cancel should return false once the request has aborted");
+        assertFalse(future.isCancelled(), "an aborted Future must not become cancelled");
+        verify(asyncHandler, times(1)).onThrowable(cause);
+    }
+
+    @Test
+    public void cancelRacingCompletionNotifiesExactlyOneTerminalCallback() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 200; i++) {
+                AtomicInteger completed = new AtomicInteger();
+                AtomicInteger throwable = new AtomicInteger();
+                @SuppressWarnings("unchecked")
+                AsyncHandler<Object> asyncHandler = mock(AsyncHandler.class);
+                when(asyncHandler.onCompleted()).thenAnswer(ignored -> {
+                    completed.incrementAndGet();
+                    return null;
+                });
+                doAnswer(ignored -> {
+                    throwable.incrementAndGet();
+                    return null;
+                }).when(asyncHandler).onThrowable(any());
+                NettyResponseFuture<?> future = new NettyResponseFuture<>(null, asyncHandler, null, 3, null, null, null);
+                CountDownLatch start = new CountDownLatch(1);
+
+                Future<Boolean> cancel = executor.submit(() -> {
+                    start.await();
+                    return future.cancel(true);
+                });
+                Future<?> done = executor.submit(() -> {
+                    start.await();
+                    future.done();
+                    return null;
+                });
+                start.countDown();
+
+                boolean cancelled = cancel.get(10, TimeUnit.SECONDS);
+                done.get(10, TimeUnit.SECONDS);
+                assertEquals(1, completed.get() + throwable.get(),
+                        "handler must be told exactly one of onCompleted/onThrowable");
+                assertEquals(cancelled, throwable.get() == 1,
+                        "cancel must return true exactly when it wins the terminal race");
+                assertEquals(cancelled, future.isCancelled());
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
