@@ -189,11 +189,8 @@ public class AsyncHttpClientDefaultsTest {
             assertEquals(method.invoke(null), Integer.parseInt(value));
         } catch (Exception e) {
             fail("Couldn't find or execute method : " + methodName, e);
-        }
-        if (previous != null) {
-            System.setProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName, previous);
-        } else {
-            System.clearProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName);
+        } finally {
+            restoreSystemProperty(propertyName, previous);
         }
     }
 
@@ -206,11 +203,8 @@ public class AsyncHttpClientDefaultsTest {
             assertEquals(method.invoke(null), Boolean.parseBoolean(value));
         } catch (Exception e) {
             fail("Couldn't find or execute method : " + methodName, e);
-        }
-        if (previous != null) {
-            System.setProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName, previous);
-        } else {
-            System.clearProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName);
+        } finally {
+            restoreSystemProperty(propertyName, previous);
         }
     }
 
@@ -223,11 +217,8 @@ public class AsyncHttpClientDefaultsTest {
             assertEquals(method.invoke(null), value);
         } catch (Exception e) {
             fail("Couldn't find or execute method : " + methodName, e);
-        }
-        if (previous != null) {
-            System.setProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName, previous);
-        } else {
-            System.clearProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName);
+        } finally {
+            restoreSystemProperty(propertyName, previous);
         }
     }
 
@@ -240,11 +231,18 @@ public class AsyncHttpClientDefaultsTest {
             assertEquals(method.invoke(null), Duration.parse(value));
         } catch (Exception e) {
             fail("Couldn't find or execute method : " + methodName, e);
+        } finally {
+            restoreSystemProperty(propertyName, previous);
         }
+    }
+
+    // Restore the property and reload the cached config, so the next test (or a rerun of this one) sees the real defaults
+    private static void restoreSystemProperty(String propertyName, String previous) {
         if (previous != null) {
             System.setProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName, previous);
         } else {
             System.clearProperty(ASYNC_CLIENT_CONFIG_ROOT + propertyName);
         }
+        AsyncHttpClientConfigHelper.reloadProperties();
     }
 }
