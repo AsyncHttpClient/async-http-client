@@ -433,10 +433,6 @@ public final class ThreadSafeCookieStore implements CookieStore {
                     secure = isSecureContext(uri, domain);
                     secureResolved = true;
                 }
-                // Lazily allocate a single result list and append matches straight into it; an imperative
-                // scan avoids the per-sub-domain-level Stream pipeline (filter/map stages, two capturing
-                // lambdas, a spliterator and the Collectors.toList intermediate list) that this ran on every
-                // cookie-enabled request.
                 int from = results == null ? 0 : results.size();
                 results = collectStoredCookies(bucket, path, tls, secure, exactDomainMatch, results);
                 if (results != null && results.size() - from > 1) {
