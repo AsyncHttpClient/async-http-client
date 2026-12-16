@@ -73,13 +73,12 @@ public class Http2ContentDecompressor extends ChannelInboundHandlerAdapter {
                     if (!keepEncodingHeader) {
                         headersFrame.headers().remove(HttpHeaderNames.CONTENT_ENCODING);
                     }
-                    if (!headersFrame.isEndStream()) {
-                        // Dropped because the declared length is the compressed one and no longer describes
-                        // the body the application will see. A frame that ends the stream carries no body to
-                        // decompress, so its length still describes this response and has to stay for the
-                        // framing check in Http2Handler.
-                        headersFrame.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
-                    }
+                    // Dropped because the declared length is the compressed one and no longer describes the
+                    // body the application will see, but stashed first so the framing check in Http2Handler
+                    // can still tell a response that promised content from one that promised none.
+                    Http2ContentLengthTracker.of(ctx.channel())
+                            .stashRemovedContentLength(headersFrame.headers().get(HttpHeaderNames.CONTENT_LENGTH));
+                    headersFrame.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
                 }
             }
             ctx.fireChannelRead(msg);
@@ -96,6 +95,10 @@ public class Http2ContentDecompressor extends ChannelInboundHandlerAdapter {
             try {
                 ByteBuf content = dataFrame.content();
                 if (content.isReadable()) {
+                    // Counted here, on the compressed bytes: an empty body that gzip encodes to a non-empty
+                    // one declares that encoded length, so the decompressed frames Http2Handler sees would
+                    // otherwise read as content withheld.
+                    Http2ContentLengthTracker.of(ctx.channel()).contentReceived();
                     decompressor.writeInbound(content.retain());
                 }
 

@@ -60,16 +60,17 @@ import static org.asynchttpclient.Dsl.asyncHttpClient;
 import static org.asynchttpclient.Dsl.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * RFC 9113 section 8.1.1: a response whose content length does not equal the sum of its DATA frame payload
- * lengths is malformed and has to be failed as a stream error. Netty's decoder keeps the running total and
- * checks it on every DATA frame and on trailing HEADERS, which leaves the response that ends on its own
- * HEADERS frame: nothing follows for it to count, so a declared length there promises content that never
- * arrives. The same response over HTTP/1.1 cannot be passed off as complete, since the body is framed by the
- * header and the missing bytes end as a closed channel.
+ * lengths is malformed and has to be failed as a stream error. Netty's decoder keeps the running total, but
+ * abandons the comparison when a client response ends having received nothing at all, so a response that
+ * declares content and sends none is delivered as a successful empty one however it ends: on its own HEADERS
+ * frame, on an empty DATA frame, or on trailers. The same response over HTTP/1.1 cannot be passed off as
+ * complete, since the body is framed by the header and the missing bytes end as a closed channel.
  */
 public class Http2ContentLengthFramingTest {
 
@@ -154,19 +155,34 @@ public class Http2ContentLengthFramingTest {
             CharSequence path = ((Http2HeadersFrame) msg).headers().path();
             String requested = path == null ? "" : path.toString();
 
-            if (requested.contains("/nothing")) {
+            if (requested.equals("/nothing")) {
                 endOnHeaders(ctx, status(200, 5));
-            } else if (requested.contains("/gzipped-nothing")) {
+            } else if (requested.equals("/gzipped-nothing")) {
                 endOnHeaders(ctx, status(200, 5).set("content-encoding", "gzip"));
-            } else if (requested.contains("/empty")) {
+            } else if (requested.equals("/empty")) {
                 endOnHeaders(ctx, status(200, 0));
-            } else if (requested.contains("/not-modified")) {
+            } else if (requested.equals("/not-modified")) {
                 endOnHeaders(ctx, status(304, 7));
-            } else if (requested.contains("/no-content")) {
+            } else if (requested.equals("/no-content")) {
                 endOnHeaders(ctx, status(204, 7));
-            } else if (requested.contains("/head")) {
+            } else if (requested.equals("/head")) {
                 endOnHeaders(ctx, status(200, 99));
-            } else if (requested.contains("/gzip")) {
+            } else if (requested.equals("/head-encoded")) {
+                endOnHeaders(ctx, status(200, 99).set("content-encoding", "gzip"));
+            } else if (requested.equals("/empty-data")) {
+                ctx.write(new DefaultHttp2HeadersFrame(status(200, 5), false));
+                ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.EMPTY_BUFFER, true));
+            } else if (requested.equals("/gzipped-empty-data")) {
+                ctx.write(new DefaultHttp2HeadersFrame(status(200, 5).set("content-encoding", "gzip"), false));
+                ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.EMPTY_BUFFER, true));
+            } else if (requested.equals("/trailers-only")) {
+                ctx.write(new DefaultHttp2HeadersFrame(status(200, 5), false));
+                ctx.writeAndFlush(new DefaultHttp2HeadersFrame(new DefaultHttp2Headers().set("x-trailer", "done"), true));
+            } else if (requested.equals("/gzip-of-empty")) {
+                byte[] compressed = gzip("");
+                ctx.write(new DefaultHttp2HeadersFrame(status(200, compressed.length).set("content-encoding", "gzip"), false));
+                ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(compressed), true));
+            } else if (requested.equals("/gzip")) {
                 byte[] compressed = gzip("hello");
                 ctx.write(new DefaultHttp2HeadersFrame(status(200, compressed.length).set("content-encoding", "gzip"), false));
                 ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(compressed), true));
@@ -224,6 +240,21 @@ public class Http2ContentLengthFramingTest {
     }
 
     @Test
+    public void responseEndingOnAnEmptyDataFrameWithDeclaredContentFailsTheStream() throws Exception {
+        assertFramingFailure("/empty-data");
+    }
+
+    @Test
+    public void compressedResponseEndingOnAnEmptyDataFrameWithDeclaredContentFailsTheStream() throws Exception {
+        assertFramingFailure("/gzipped-empty-data");
+    }
+
+    @Test
+    public void responseEndingOnTrailersWithDeclaredContentFailsTheStream() throws Exception {
+        assertFramingFailure("/trailers-only");
+    }
+
+    @Test
     public void responseEndingOnHeadersWithoutDeclaredContentIsDelivered() throws Exception {
         try (AsyncHttpClient client = client()) {
             Response response = client.prepareGet(url("/empty")).execute().get(10, SECONDS);
@@ -247,6 +278,30 @@ public class Http2ContentLengthFramingTest {
 
             Response noContent = client.prepareGet(url("/no-content")).execute().get(10, SECONDS);
             assertEquals(204, noContent.getStatusCode());
+        }
+    }
+
+    @Test
+    public void compressedEmptyBodyIsDelivered() throws Exception {
+        try (AsyncHttpClient client = client()) {
+            // The declared length describes the gzip stream, which is not empty even though the body it
+            // encodes is, so the content that satisfies it is counted before it is decompressed away.
+            Response response = client.prepareGet(url("/gzip-of-empty")).execute().get(10, SECONDS);
+            assertEquals(200, response.getStatusCode());
+            assertEquals("", response.getResponseBody());
+        }
+    }
+
+    @Test
+    public void aDecompressedResponseExposesNeitherTheEncodingNorItsCompressedLength() throws Exception {
+        try (AsyncHttpClient client = client()) {
+            // Content-Length is kept for the framing check off the headers, not on them: the declared length
+            // describes the compressed bytes, so handing it to the application alongside a removed
+            // Content-Encoding would describe neither what arrived nor what was delivered.
+            Response head = client.prepareHead(url("/head-encoded")).execute().get(10, SECONDS);
+            assertEquals(200, head.getStatusCode());
+            assertNull(head.getHeader("content-length"));
+            assertNull(head.getHeader("content-encoding"));
         }
     }
 
