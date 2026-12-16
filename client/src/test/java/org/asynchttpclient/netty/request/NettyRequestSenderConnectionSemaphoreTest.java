@@ -15,18 +15,86 @@
  */
 package org.asynchttpclient.netty.request;
 
+import io.netty.channel.Channel;
+import io.netty.util.AttributeKey;
+import org.asynchttpclient.AsyncCompletionHandlerBase;
+import org.asynchttpclient.AsyncHttpClient;
+import org.asynchttpclient.DefaultAsyncHttpClientConfig;
+import org.asynchttpclient.Response;
 import org.asynchttpclient.netty.channel.CombinedConnectionSemaphore;
 import org.asynchttpclient.netty.channel.ConnectionSemaphore;
 import org.asynchttpclient.netty.channel.MaxConnectionSemaphore;
 import org.asynchttpclient.netty.channel.NoopConnectionSemaphore;
+import org.asynchttpclient.testserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.asynchttpclient.Dsl.asyncHttpClient;
 import static org.asynchttpclient.Dsl.config;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NettyRequestSenderConnectionSemaphoreTest {
+
+    private static final AttributeKey<Runnable> PERMIT_RELEASE = AttributeKey.valueOf("permitRelease");
+
+    private static HttpServer server;
+
+    @BeforeAll
+    static void startServer() throws Exception {
+        server = new HttpServer();
+        server.start();
+    }
+
+    @AfterAll
+    static void stopServer() throws Exception {
+        server.close();
+    }
+
+    @Test
+    void anUnlimitedConnectionBindsNoPermitRelease() throws Exception {
+        assertFalse(newConnectionHoldsAPermitRelease(config()));
+    }
+
+    @Test
+    void aLimitedConnectionBindsThePermitRelease() throws Exception {
+        assertTrue(newConnectionHoldsAPermitRelease(config().setMaxConnectionsPerHost(2)));
+    }
+
+    @Test
+    void aFactoryReturningNullMeansNoLimit() throws Exception {
+        assertNull(NettyRequestSender.newConnectionSemaphore(config().setConnectionSemaphoreFactory(c -> null).build()));
+        assertFalse(newConnectionHoldsAPermitRelease(config().setConnectionSemaphoreFactory(c -> null)));
+    }
+
+    /**
+     * Sends one request on a new connection and reports whether that connection carries the permit release
+     * that NettyConnectListener binds to it, read when the connection is offered back to the pool.
+     */
+    private static boolean newConnectionHoldsAPermitRelease(DefaultAsyncHttpClientConfig.Builder config) throws Exception {
+        AtomicReference<Boolean> bound = new AtomicReference<>();
+        server.enqueueOk();
+        try (AsyncHttpClient client = asyncHttpClient(config)) {
+            Response response = client.prepareGet(server.getHttpUrl()).execute(new AsyncCompletionHandlerBase() {
+                @Override
+                public void onConnectionOffer(Channel connection) {
+                    bound.set(connection.attr(PERMIT_RELEASE).get() != null);
+                }
+            }).get(10, TimeUnit.SECONDS);
+            assertEquals(200, response.getStatusCode());
+        }
+        assertNotNull(bound.get(), "sanity: the connection was offered to the pool");
+        return bound.get();
+    }
 
     @Test
     void unlimitedDefaultTakesNoPermits() {

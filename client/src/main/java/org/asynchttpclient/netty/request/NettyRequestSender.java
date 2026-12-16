@@ -1748,11 +1748,11 @@ public final class NettyRequestSender {
     }
 
     static @Nullable ConnectionSemaphore newConnectionSemaphore(AsyncHttpClientConfig config) {
-        ConnectionSemaphore semaphore = config.getConnectionSemaphoreFactory() == null
+        @Nullable ConnectionSemaphore semaphore = config.getConnectionSemaphoreFactory() == null
                 ? new DefaultConnectionSemaphoreFactory().newConnectionSemaphore(config)
                 : config.getConnectionSemaphoreFactory().newConnectionSemaphore(config);
         // Exactly the built-in class: a subclass may override acquire or release.
-        return semaphore.getClass() == NoopConnectionSemaphore.class ? null : semaphore;
+        return semaphore == null || semaphore.getClass() == NoopConnectionSemaphore.class ? null : semaphore;
     }
 
     private boolean isOnEventLoop() {
