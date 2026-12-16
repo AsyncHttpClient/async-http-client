@@ -55,6 +55,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * the permit holder and two release callbacks, setting the channel attribute and adding the close listener,
  * which runs when the connection closes. {@code noPermit} is the same connection without a semaphore.
  * Both build the response future and a fresh close future, which every new connection has anyway.
+ *
+ * <p>{@code noopPermit} is a copy of code that production no longer runs for the no-op semaphore, kept to
+ * compare against. It is not updated with the code it was copied from, so it will drift from it.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
