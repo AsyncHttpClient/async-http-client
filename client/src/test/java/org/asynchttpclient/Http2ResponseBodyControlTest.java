@@ -399,7 +399,9 @@ public class Http2ResponseBodyControlTest {
     public void suspensionCannotDeferBodylessResponse() throws Exception {
         try (AsyncHttpClient client = http2Client()) {
             RecordingHandler handler = new RecordingHandler();
-            ListenableFuture<RecordingHandler> request = client.prepareGet(url("/empty")).execute(handler);
+            ListenableFuture<RecordingHandler> request = client.prepareGet(url("/empty"))
+                    .setReadTimeout(Duration.ofSeconds(5))
+                    .execute(handler);
             ResponseBodyControl control = handler.control.get(5, SECONDS);
 
             assertSame(handler, request.get(5, SECONDS));
