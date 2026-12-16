@@ -33,8 +33,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * {@code ThreadSafeCookieStore.add(Uri, Cookie)} for a Set-Cookie
  * received over plaintext. Before storing it, the store checks every domain bucket in the jar for a
- * Secure cookie the new one would overlay, so the cost grows with the number of domains. The new
- * cookie's domain is related to none of them.
+ * Secure cookie the new one would overlay, so the cost grows with the number of domains. None of
+ * the stored Secure cookies is related to the new cookie's domain; from the second invocation on, the
+ * new cookie replaces its own earlier copy, which sits in a bucket of its own.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
