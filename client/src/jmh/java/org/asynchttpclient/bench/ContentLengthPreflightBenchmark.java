@@ -48,6 +48,18 @@ import static org.asynchttpclient.util.HttpUtils.urlEncodeFormParams;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 public class ContentLengthPreflightBenchmark {
 
+    private static final MethodHandle CHECK_CONTENT_LENGTH;
+
+    static {
+        try {
+            Method method = NettyRequestFactory.class.getDeclaredMethod("checkContentLength", Request.class);
+            method.setAccessible(true);
+            CHECK_CONTENT_LENGTH = MethodHandles.lookup().unreflect(method);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     @Param({"string", "form"})
     public String body;
 
@@ -62,10 +74,9 @@ public class ContentLengthPreflightBenchmark {
     public String text;
 
     private Request request;
-    private MethodHandle checkContentLength;
 
     @Setup(Level.Trial)
-    public void setup() throws Exception {
+    public void setup() {
         String unit = "ascii".equals(text) ? "{\"id\":12345,\"name\":\"value\"} " : "\u043f\u0440\u0438\u0432\u0435\u0442 ";
         StringBuilder sb = new StringBuilder(length + unit.length());
         while (sb.length() < length) {
@@ -85,14 +96,10 @@ public class ContentLengthPreflightBenchmark {
             bodyLength = urlEncodeFormParams(builder.build().getFormParams(), charset).remaining();
         }
         request = builder.setHeader(CONTENT_LENGTH, bodyLength).build();
-
-        Method method = NettyRequestFactory.class.getDeclaredMethod("checkContentLength", Request.class);
-        method.setAccessible(true);
-        checkContentLength = MethodHandles.lookup().unreflect(method);
     }
 
     @Benchmark
     public void checkContentLength() throws Throwable {
-        checkContentLength.invokeExact(request);
+        CHECK_CONTENT_LENGTH.invokeExact(request);
     }
 }
