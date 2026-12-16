@@ -255,6 +255,31 @@ public class ThreadSafeCookieStoreGetTest {
     }
 
     @Test
+    public void aBucketWhoseCookiesAllFailThePathReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("DEEP=V; Path=/deep"));
+
+        assertTrue(store.get(Uri.create("http://www.foo.com/x")).isEmpty());
+        assertEquals(setOf("DEEP=V"), namesValues(store.get(Uri.create("http://www.foo.com/deep"))));
+    }
+
+    @Test
+    public void matchesFoundOnlyInAParentBucketKeepTheirPathOrder() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri host = Uri.create("http://www.foo.com/");
+        store.add(host, ClientCookieDecoder.LAX.decode("HOSTONLY=V; Path=/elsewhere"));
+        // The bucket iterates SHALLOW first, so only the path sort puts DEEPER ahead of it.
+        store.add(host, ClientCookieDecoder.LAX.decode("SHALLOW=V; Domain=foo.com; Path=/a"));
+        store.add(host, ClientCookieDecoder.LAX.decode("DEEPER=V; Domain=foo.com; Path=/a/b"));
+
+        List<String> names = new ArrayList<>();
+        for (Cookie cookie : store.get(Uri.create("http://www.foo.com/a/b/c"))) {
+            names.add(cookie.name());
+        }
+        assertEquals(List.of("DEEPER", "SHALLOW"), names);
+    }
+
+    @Test
     public void aHostCookieIsFoundWhileOtherDomainsComeAndGo() throws Exception {
         ThreadSafeCookieStore store = new ThreadSafeCookieStore();
         Uri host = Uri.create("http://www.foo.com/");
