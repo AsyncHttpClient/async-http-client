@@ -46,7 +46,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class NettyRequestFactoryContentLengthTest {
 
     private static final Charset WINDOWS_1252 = Charset.forName("windows-1252");
-    private static final List<Charset> CHARSETS = List.of(UTF_8, ISO_8859_1, US_ASCII, UTF_16, WINDOWS_1252);
 
     // Every kind of char an encoder treats apart: ASCII, Latin-1, the 2- and 3-byte UTF-8 ranges, a surrogate pair,
     // and unpaired surrogates at either end and next to each other.
@@ -70,18 +69,32 @@ public class NettyRequestFactoryContentLengthTest {
 
     @Test
     public void formBodyLengthIsTheLengthOfItsBytes() {
-        for (Charset charset : CHARSETS) {
-            for (String name : TEXTS) {
-                for (String value : TEXTS) {
-                    assertFormBodyLength(List.of(new Param(name, value)), charset);
-                    assertFormBodyLength(List.of(new Param(name, null), new Param(value, name)), charset);
-                }
-            }
-            List<String> texts = randomTexts();
-            for (int i = 0; i + 1 < texts.size(); i += 2) {
-                assertFormBodyLength(List.of(new Param(texts.get(i), texts.get(i + 1)), new Param("k", null)), charset);
+        for (String name : TEXTS) {
+            for (String value : TEXTS) {
+                assertFormBodyLength(List.of(new Param(name, value)), UTF_8);
+                assertFormBodyLength(List.of(new Param(name, null), new Param(value, name)), UTF_8);
             }
         }
+        List<String> texts = randomTexts();
+        for (int i = 0; i + 1 < texts.size(); i += 2) {
+            assertFormBodyLength(List.of(new Param(texts.get(i), texts.get(i + 1)), new Param("k", null)), UTF_8);
+        }
+    }
+
+    @Test
+    public void formBodyLengthOfNoParamsIsZero() {
+        assertEquals(0, NettyRequestFactory.formBodyLength(List.of(), UTF_8));
+    }
+
+    // Other charsets encode the form, each in its own way: "k=" and the value's bytes as %XX.
+    @Test
+    public void formBodyLengthOfOtherCharsetsIsTheirEncoding() {
+        List<Param> params = List.of(new Param("k", "\u00e9"));
+        assertEquals("k=%C3%A9".length(), NettyRequestFactory.formBodyLength(params, UTF_8));
+        assertEquals("k=%E9".length(), NettyRequestFactory.formBodyLength(params, ISO_8859_1));
+        assertEquals("k=%E9".length(), NettyRequestFactory.formBodyLength(params, WINDOWS_1252));
+        assertEquals("k=%3F".length(), NettyRequestFactory.formBodyLength(params, US_ASCII));
+        assertEquals("k=%FE%FF%00%E9".length(), NettyRequestFactory.formBodyLength(params, UTF_16));
     }
 
     @Test

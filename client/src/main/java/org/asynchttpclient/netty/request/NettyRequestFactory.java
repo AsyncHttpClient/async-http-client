@@ -344,7 +344,10 @@ public final class NettyRequestFactory {
 
     // The length of urlEncodeFormParams(params, charset), counted without encoding for UTF-8. It follows
     // Utf8UrlEncoder.encodeAndAppendFormElement, whose output is ASCII: one byte per char.
-    static long formBodyLength(List<Param> params, @Nullable Charset charset) {
+    static long formBodyLength(List<Param> params, Charset charset) {
+        if (params.isEmpty()) {
+            return 0;
+        }
         if (!UTF_8.equals(charset)) {
             return urlEncodeFormParams(params, charset).remaining();
         }
