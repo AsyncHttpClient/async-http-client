@@ -250,9 +250,10 @@ public class ProxyUnauthorized407Interceptor {
                 } catch (SpnegoEngineException e) {
                     // Same as the origin 401: a Negotiate proxy realm does not fall back to the NTLM
                     // challenge offered next to it, which would hand the proxy a response derived from the
-                    // realm's password over a nonce it chose.
+                    // realm's password over a nonce it chose, and the aborted request exits the interception
+                    // instead of being delivered to a handler that has already been told it failed.
                     requestSender.abort(channel, future, e);
-                    return false;
+                    return true;
                 }
                 break;
             case SCRAM_SHA_256:

@@ -216,9 +216,10 @@ public class Unauthorized401Interceptor {
                     // offers alongside it: NTLM puts a response derived from the realm's password over a
                     // nonce the peer chose on the wire, which the Kerberos exchange never does, and it
                     // leaves the peer unauthenticated. Minting the token is what failed, so the exchange
-                    // ends here whatever else was offered.
+                    // ends here whatever else was offered. The request is aborted, so exit the interception
+                    // rather than hand this response to a handler that has already been told it failed.
                     requestSender.abort(channel, future, e);
-                    return false;
+                    return true;
                 }
                 break;
             case SCRAM_SHA_256:

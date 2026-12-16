@@ -15,15 +15,19 @@
  */
 package org.asynchttpclient.spnego;
 
+import io.netty.handler.codec.http.HttpHeaders;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.io.FileUtils;
 import org.apache.kerby.kerberos.kerb.server.SimpleKdcServer;
 import org.asynchttpclient.AbstractBasicTest;
+import org.asynchttpclient.AsyncHandler;
 import org.asynchttpclient.AsyncHttpClient;
+import org.asynchttpclient.HttpResponseBodyPart;
+import org.asynchttpclient.HttpResponseStatus;
 import org.asynchttpclient.Realm;
 import org.asynchttpclient.Realm.AuthScheme;
-import org.asynchttpclient.Response;
+import org.asynchttpclient.ResponseBodyControl;
 import org.asynchttpclient.proxy.ProxyServer;
 import org.eclipse.jetty.server.Request;
 import org.eclipse.jetty.server.handler.AbstractHandler;
@@ -33,13 +37,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
+import static java.util.Collections.singletonList;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.asynchttpclient.Dsl.asyncHttpClient;
 import static org.asynchttpclient.Dsl.config;
@@ -250,7 +258,7 @@ public class SpnegoEngineTest extends AbstractBasicTest {
                 .setLoginContextName("alice");
     }
 
-    private static @Nullable Throwable failureOf(Future<Response> future) throws Exception {
+    private static @Nullable Throwable failureOf(Future<?> future) throws Exception {
         try {
             future.get(TIMEOUT, SECONDS);
             return null;
@@ -259,24 +267,87 @@ public class SpnegoEngineTest extends AbstractBasicTest {
         }
     }
 
+    /**
+     * Records the response callbacks so a test can assert the handler is told nothing once the request has
+     * failed. The failure releases the caller of {@code get()} before the event loop is done with the
+     * response, so {@link #eventsAfterCallback()} gives a late callback time to land before reading them.
+     */
+    private static final class RecordingHandler implements AsyncHandler<Void> {
+        private final Queue<String> events = new ConcurrentLinkedQueue<>();
+        private final CountDownLatch responseCallback = new CountDownLatch(1);
+
+        private State record(String event) {
+            events.add(event);
+            responseCallback.countDown();
+            return State.CONTINUE;
+        }
+
+        List<String> eventsAfterCallback() throws InterruptedException {
+            responseCallback.await(1, SECONDS);
+            return new ArrayList<>(events);
+        }
+
+        @Override
+        public State onStatusReceived(HttpResponseStatus responseStatus) {
+            return record("onStatusReceived");
+        }
+
+        @Override
+        public State onHeadersReceived(HttpHeaders headers) {
+            return record("onHeadersReceived");
+        }
+
+        @Override
+        public State onResponseBodyStart(ResponseBodyControl control) {
+            return record("onResponseBodyStart");
+        }
+
+        @Override
+        public State onBodyPartReceived(HttpResponseBodyPart bodyPart) {
+            return record("onBodyPartReceived");
+        }
+
+        @Override
+        public State onTrailingHeadersReceived(HttpHeaders headers) {
+            return record("onTrailingHeadersReceived");
+        }
+
+        @Override
+        public void onThrowable(Throwable t) {
+            events.add("onThrowable");
+        }
+
+        @Override
+        public @Nullable Void onCompleted() {
+            record("onCompleted");
+            return null;
+        }
+    }
+
     @Test
     public void negotiateRealmDoesNotAnswer401WithNtlm() throws Exception {
+        RecordingHandler handler = new RecordingHandler();
         try (AsyncHttpClient client = asyncHttpClient(config().setRealm(negotiateRealm()))) {
-            Throwable failure = failureOf(client.prepareGet(getTargetUrl()).execute());
+            Throwable failure = failureOf(client.prepareGet(getTargetUrl()).execute(handler));
             assertTrue(originCredentials.isEmpty(), () -> "answered the 401 with " + originCredentials);
             assertInstanceOf(SpnegoEngineException.class, failure);
+            assertEquals(singletonList("onThrowable"), handler.eventsAfterCallback(),
+                    "the handler must see nothing after onThrowable");
         }
     }
 
     @Test
     public void negotiateProxyRealmDoesNotAnswer407WithNtlm() throws Exception {
         ProxyServer proxy = proxyServer("localhost", port2).setRealm(negotiateRealm()).build();
+        RecordingHandler handler = new RecordingHandler();
         try (AsyncHttpClient client = asyncHttpClient()) {
             Throwable failure = failureOf(client.prepareGet("http://localhost:" + port1 + "/proxied")
                     .setProxyServer(proxy)
-                    .execute());
+                    .execute(handler));
             assertTrue(proxyCredentials.isEmpty(), () -> "answered the 407 with " + proxyCredentials);
             assertInstanceOf(SpnegoEngineException.class, failure);
+            assertEquals(singletonList("onThrowable"), handler.eventsAfterCallback(),
+                    "the handler must see nothing after onThrowable");
         }
     }
 
