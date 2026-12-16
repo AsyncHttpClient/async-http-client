@@ -58,6 +58,10 @@ public final class ThreadSafeCookieStore implements CookieStore {
     // granular (so it ties under a flood) and wall-clock based (an NTP step backward would reorder it).
     private final AtomicLong cookieSequence = new AtomicLong();
     private final LongSupplier clock;
+    // Set before the first cookie is stored and never cleared, so get can skip the lookup for a client that
+    // never received one. Not cookieJar.isEmpty(): under concurrent updates it is an estimate and can read
+    // empty while this host's bucket is present.
+    private volatile boolean everStored;
 
     public ThreadSafeCookieStore() {
         this(System::currentTimeMillis);
@@ -78,8 +82,7 @@ public final class ThreadSafeCookieStore implements CookieStore {
 
     @Override
     public List<Cookie> get(Uri uri) {
-        // Most clients never receive a cookie; an empty jar cannot match, so skip the host work.
-        if (cookieJar.isEmpty()) {
+        if (!everStored) {
             return Collections.emptyList();
         }
         return get(uri, requestDomain(uri), requestPath(uri));
@@ -334,6 +337,9 @@ public final class ThreadSafeCookieStore implements CookieStore {
         if (hasCookieExpired(cookie, 0)) {
             cookieJar.getOrDefault(keyDomain, Collections.emptyMap()).remove(key);
         } else {
+            if (!everStored) {
+                everStored = true;
+            }
             final Map<CookieKey, StoredCookie> innerMap = cookieJar.computeIfAbsent(keyDomain, domain -> new ConcurrentHashMap<>());
             innerMap.put(key, new StoredCookie(cookie, hostOnly, cookie.maxAge() != Cookie.UNDEFINED_MAX_AGE, clock.getAsLong(),
                     cookieSequence.getAndIncrement(), requestSecure, requestTls));

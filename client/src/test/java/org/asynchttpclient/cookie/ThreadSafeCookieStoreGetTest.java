@@ -20,9 +20,11 @@ import io.netty.handler.codec.http.cookie.Cookie;
 import org.asynchttpclient.uri.Uri;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -250,5 +252,41 @@ public class ThreadSafeCookieStoreGetTest {
         assertEquals(setOf("DEEP=V", "HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/deep"))));
         assertEquals(setOf("HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/x"))));
         assertTrue(store.get(Uri.create("http://sub.www.foo.com/deep")).isEmpty(), "host-only cookies only");
+    }
+
+    @Test
+    public void aHostCookieIsFoundWhileOtherDomainsComeAndGo() throws Exception {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri host = Uri.create("http://www.foo.com/");
+        store.add(host, ClientCookieDecoder.LAX.decode("SESSION=V; Path=/"));
+
+        AtomicBoolean stop = new AtomicBoolean();
+        List<Thread> churners = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            String name = "other" + t;
+            Uri other = Uri.create("http://" + name + ".example/");
+            Thread churner = new Thread(() -> {
+                while (!stop.get()) {
+                    store.add(other, ClientCookieDecoder.LAX.decode(name + "=V; Path=/"));
+                    store.remove(cookie -> cookie.name().equals(name));
+                }
+            });
+            churners.add(churner);
+            churner.start();
+        }
+        int misses = 0;
+        try {
+            for (int i = 0; i < 2_000_000; i++) {
+                if (store.get(host).isEmpty()) {
+                    misses++;
+                }
+            }
+        } finally {
+            stop.set(true);
+            for (Thread churner : churners) {
+                churner.join();
+            }
+        }
+        assertEquals(0, misses, "gets that missed the host's own cookie");
     }
 }
