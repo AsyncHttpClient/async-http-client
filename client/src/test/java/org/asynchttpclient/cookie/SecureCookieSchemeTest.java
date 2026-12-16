@@ -115,16 +115,21 @@ public class SecureCookieSchemeTest {
         assertEquals(201, child.getAll().size(), "a plaintext Domain cookie over a Secure grandchild's host");
     }
 
-    /** A sibling host does not domain-match, but a Domain cookie for the parent covers the sibling too. */
     @Test
     public void theOverlayCheckIgnoresASiblingHost() {
         ThreadSafeCookieStore store = new ThreadSafeCookieStore();
         set(store, "https://a.example.com/", "SID=good; Secure; Path=/");
         set(store, "http://b.example.com/", "SID=other; Path=/");
         assertEquals(2, store.getAll().size(), store.getAll().toString());
+    }
 
+    /** A Domain cookie for the parent covers every host under it, a sibling of the request host included. */
+    @Test
+    public void aParentDomainCookieCannotOverlayASiblingsSecureCookie() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "https://a.example.com/", "SID=good; Secure; Path=/");
         set(store, "http://b.example.com/", "SID=evil; Domain=example.com; Path=/");
-        assertEquals(2, store.getAll().size(), store.getAll().toString());
+        assertEquals(1, store.getAll().size(), store.getAll().toString());
     }
 
     /** Names that only end in the same characters do not domain-match. */
@@ -138,6 +143,30 @@ public class SecureCookieSchemeTest {
             set(store, "http://www.example.com/", "SID=other; Path=/");
             assertEquals(3, store.getAll().size(), secure + ": " + store.getAll());
         }
+    }
+
+    /** A dot at the boundary is not enough: the labels after it must be the same. */
+    @Test
+    public void theOverlayCheckComparesTheWholeSuffix() {
+        ThreadSafeCookieStore hostUnderOther = new ThreadSafeCookieStore();
+        set(hostUnderOther, "https://exampla.com/", "SID=good; Secure; Path=/");
+        set(hostUnderOther, "http://www.example.com/", "SID=other; Path=/");
+        assertEquals(2, hostUnderOther.getAll().size(),
+                "www.example.com under exampla.com: " + hostUnderOther.getAll());
+
+        ThreadSafeCookieStore domainOverOther = new ThreadSafeCookieStore();
+        set(domainOverOther, "https://www.exampla.com/", "SID=good; Secure; Path=/");
+        set(domainOverOther, "http://b.example.com/", "SID=other; Domain=example.com; Path=/");
+        assertEquals(2, domainOverOther.getAll().size(),
+                "example.com over www.exampla.com: " + domainOverOther.getAll());
+    }
+
+    /** a.evil.com has a dot where ".bank.com" would start, but no more in common. */
+    @Test
+    public void aHostCannotSetACookieForAnUnrelatedDomain() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        set(store, "http://a.evil.com/", "SID=evil; Domain=bank.com; Path=/");
+        assertTrue(store.getAll().isEmpty(), store.getAll().toString());
     }
 
     /** RFC 6265 section 5.1.3: an IP address domain-matches only itself. */
@@ -163,6 +192,13 @@ public class SecureCookieSchemeTest {
         set(store, "http://www.example.com./", "SID=evil; Domain=.example.com; Path=/");
         assertEquals(1, store.getAll().size(), store.getAll().toString());
         assertEquals("good", sent(store, "https://example.com/", "SID"));
+
+        // The same host and Domain spellings are accepted for a name no Secure cookie holds.
+        set(store, "http://www.example.com./", "lang=en; Domain=example.com.; Path=/");
+        set(store, "http://www.example.com./", "theme=dark; Domain=.example.com; Path=/");
+        assertEquals(3, store.getAll().size(), store.getAll().toString());
+        assertEquals("en", sent(store, "http://www.example.com/", "lang"));
+        assertEquals("dark", sent(store, "http://www.example.com/", "theme"));
     }
 
     /** A Secure cookie a loopback server set over plaintext is still protected from a non-loopback subdomain. */
