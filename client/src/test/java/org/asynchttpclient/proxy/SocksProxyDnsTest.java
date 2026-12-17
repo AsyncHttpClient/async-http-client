@@ -58,22 +58,30 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SocksProxyDnsTest {
 
     @ParameterizedTest
-    @CsvSource({"SOCKS_V4,false,false", "SOCKS_V5,false,false",
-            "SOCKS_V4,true,false", "SOCKS_V5,true,false",
-            "SOCKS_V4,false,true", "SOCKS_V5,false,true",
-            "SOCKS_V4,true,true", "SOCKS_V5,true,true"})
-    void destinationResolutionDependsOnProxyType(ProxyType type, boolean resolverGroup, boolean explicitAddress) throws Exception {
+    @CsvSource({"SOCKS_V4,false,false,false", "SOCKS_V5,false,false,false",
+            "SOCKS_V4,true,false,false", "SOCKS_V5,true,false,false",
+            "SOCKS_V4,false,true,false", "SOCKS_V5,false,true,false",
+            "SOCKS_V4,true,true,false", "SOCKS_V5,true,true,false",
+            "SOCKS_V5,false,false,true", "SOCKS_V5,true,false,true"})
+    void destinationResolutionDependsOnProxyType(ProxyType type, boolean resolverGroup, boolean explicitAddress,
+                                                boolean globalProxy) throws Exception {
         RecordingResolver resolver = new RecordingResolver(type == ProxyType.SOCKS_V4);
         try (StubProxy proxy = new StubProxy(type);
              AddressResolverGroup<InetSocketAddress> group = resolverGroup(resolver)) {
             DefaultAsyncHttpClientConfig.Builder builder = clientConfig();
+            ProxyServer.Builder proxyBuilder = new ProxyServer.Builder("proxy.test", proxy.port()).setProxyType(type);
+            if (globalProxy) {
+                builder.setProxyServer(proxyBuilder);
+            }
             if (resolverGroup) {
                 builder.setAddressResolverGroup(group);
             }
             try (AsyncHttpClient client = asyncHttpClient(builder)) {
                 RequestBuilder request = get("http://origin.invalid:43210/path")
-                        .setNameResolver(resolver)
-                        .setProxyServer(new ProxyServer.Builder("proxy.test", proxy.port()).setProxyType(type));
+                        .setNameResolver(resolver);
+                if (!globalProxy) {
+                    request.setProxyServer(proxyBuilder);
+                }
                 if (explicitAddress) {
                     request.setAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 2}));
                 }
@@ -168,7 +176,7 @@ class SocksProxyDnsTest {
     }
 
     private static final class StubProxy implements AutoCloseable {
-        private final ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        private final ServerSocket server = new ServerSocket(0, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         private final ExecutorService executor = Executors.newSingleThreadExecutor();
         private final Future<?> serving;
 
