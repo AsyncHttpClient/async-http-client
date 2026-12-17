@@ -434,7 +434,9 @@ AsyncHttpClient client = asyncHttpClient(config()
         .setRealm(basicAuthRealm("proxyUser", "proxyPassword"))));
 ```
 
-SOCKS4 and SOCKS5 proxies are also supported.
+SOCKS4 and SOCKS5 proxies are also supported. SOCKS5 destination hostnames are
+resolved by the proxy. Use `setAddress(...)` on the request to supply an explicit
+address instead.
 
 ## Community
 

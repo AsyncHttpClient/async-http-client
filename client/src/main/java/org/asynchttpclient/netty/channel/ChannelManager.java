@@ -61,6 +61,7 @@ import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.resolver.AddressResolver;
 import io.netty.resolver.AddressResolverGroup;
 import io.netty.resolver.NameResolver;
+import io.netty.resolver.NoopAddressResolverGroup;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.Future;
@@ -1061,6 +1062,9 @@ public class ChannelManager {
 
         if (proxy != null && proxy.getProxyType().isSocks()) {
             Bootstrap socksBootstrap = httpBootstrap.clone();
+            if (proxy.getProxyType() == ProxyType.SOCKS_V5) {
+                socksBootstrap.resolver(NoopAddressResolverGroup.INSTANCE);
+            }
             ChannelHandler httpBootstrapHandler = socksBootstrap.config().handler();
 
             if (addressResolverGroup != null) {
