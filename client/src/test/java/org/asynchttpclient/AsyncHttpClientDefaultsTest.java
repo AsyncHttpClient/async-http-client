@@ -31,6 +31,12 @@ import static org.junit.jupiter.api.Assertions.fail;
 public class AsyncHttpClientDefaultsTest {
 
     @Test
+    public void testDefaultSocks5RemoteDnsEnabled() {
+        assertFalse(AsyncHttpClientConfigDefaults.defaultSocks5RemoteDnsEnabled());
+        testBooleanSystemProperty("socks5RemoteDnsEnabled", "defaultSocks5RemoteDnsEnabled", "true");
+    }
+
+    @Test
     public void testDefaultUseOnlyEpollNativeTransport() {
         assertFalse(AsyncHttpClientConfigDefaults.defaultUseOnlyEpollNativeTransport());
         testBooleanSystemProperty("useOnlyEpollNativeTransport", "defaultUseOnlyEpollNativeTransport", "false");

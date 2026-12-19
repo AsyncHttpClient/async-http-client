@@ -37,6 +37,7 @@ import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
 import io.netty.resolver.AddressResolver;
 import io.netty.resolver.AddressResolverGroup;
 import io.netty.util.AsciiString;
+import io.netty.util.NetUtil;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.EventExecutor;
@@ -752,6 +753,11 @@ public final class NettyRequestSender {
                 InetSocketAddress inetSocketAddress = new InetSocketAddress(request.getAddress(), port);
                 Promise<List<InetSocketAddress>> promise = ImmediateEventExecutor.INSTANCE.newPromise();
                 return promise.setSuccess(singletonList(inetSocketAddress));
+            }
+            if (config.isSocks5RemoteDnsEnabled() && proxy != null && !proxy.isIgnoredForHost(uri.getHost())
+                    && proxy.getProxyType() == ProxyType.SOCKS_V5
+                    && !NetUtil.isValidIpV4Address(uri.getHost()) && !NetUtil.isValidIpV6Address(uri.getHost())) {
+                return ImmediateEventExecutor.INSTANCE.newSucceededFuture(singletonList(unresolvedRemoteAddress));
             }
             return resolveHostname(request, unresolvedRemoteAddress, asyncHandler);
         }
