@@ -9,6 +9,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class DefaultAsyncHttpClientConfigTest {
 
     @Test
+    void testSocks5RemoteDns_DefaultIsFalse() {
+        assertFalse(new DefaultAsyncHttpClientConfig.Builder().build().isSocks5RemoteDnsEnabled());
+    }
+
+    @Test
+    void testSocks5RemoteDns_SetAndCopy() {
+        DefaultAsyncHttpClientConfig config = new DefaultAsyncHttpClientConfig.Builder()
+                .setSocks5RemoteDnsEnabled(true).build();
+        assertTrue(config.isSocks5RemoteDnsEnabled());
+        assertTrue(new DefaultAsyncHttpClientConfig.Builder(config).build().isSocks5RemoteDnsEnabled());
+        assertFalse(new DefaultAsyncHttpClientConfig.Builder(config).setSocks5RemoteDnsEnabled(false)
+                .build().isSocks5RemoteDnsEnabled());
+    }
+
+    @Test
     void testHttp2MaxDecompressedResponseSize_DefaultIs256MiB() {
         DefaultAsyncHttpClientConfig config = new DefaultAsyncHttpClientConfig.Builder().build();
         assertEquals(256L * 1024 * 1024, config.getHttp2MaxDecompressedResponseSize(),

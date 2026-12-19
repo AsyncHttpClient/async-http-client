@@ -752,7 +752,8 @@ public final class NettyRequestSender {
                 Promise<List<InetSocketAddress>> promise = ImmediateEventExecutor.INSTANCE.newPromise();
                 return promise.setSuccess(singletonList(inetSocketAddress));
             }
-            if (proxy != null && !proxy.isIgnoredForHost(uri.getHost()) && proxy.getProxyType() == ProxyType.SOCKS_V5
+            if (config.isSocks5RemoteDnsEnabled() && proxy != null && !proxy.isIgnoredForHost(uri.getHost())
+                    && proxy.getProxyType() == ProxyType.SOCKS_V5
                     && !NetUtil.isValidIpV4Address(uri.getHost()) && !NetUtil.isValidIpV6Address(uri.getHost())) {
                 return ImmediateEventExecutor.INSTANCE.newSucceededFuture(singletonList(unresolvedRemoteAddress));
             }

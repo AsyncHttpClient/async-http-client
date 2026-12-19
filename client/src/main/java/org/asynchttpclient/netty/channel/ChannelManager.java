@@ -1062,7 +1062,7 @@ public class ChannelManager {
 
         if (proxy != null && proxy.getProxyType().isSocks()) {
             Bootstrap socksBootstrap = httpBootstrap.clone();
-            if (proxy.getProxyType() == ProxyType.SOCKS_V5) {
+            if (config.isSocks5RemoteDnsEnabled() && proxy.getProxyType() == ProxyType.SOCKS_V5) {
                 socksBootstrap.resolver(NoopAddressResolverGroup.INSTANCE);
             }
             ChannelHandler httpBootstrapHandler = socksBootstrap.config().handler();

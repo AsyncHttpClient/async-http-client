@@ -56,6 +56,7 @@ public final class AsyncHttpClientConfigDefaults {
     public static final String FILTER_INSECURE_CIPHER_SUITES_CONFIG = "filterInsecureCipherSuites";
     public static final String USE_PROXY_SELECTOR_CONFIG = "useProxySelector";
     public static final String USE_PROXY_PROPERTIES_CONFIG = "useProxyProperties";
+    public static final String SOCKS5_REMOTE_DNS_ENABLED_CONFIG = "socks5RemoteDnsEnabled";
     public static final String VALIDATE_RESPONSE_HEADERS_CONFIG = "validateResponseHeaders";
     public static final String AGGREGATE_WEBSOCKET_FRAME_FRAGMENTS_CONFIG = "aggregateWebSocketFrameFragments";
     public static final String ENABLE_WEBSOCKET_COMPRESSION_CONFIG = "enableWebSocketCompression";
@@ -222,6 +223,10 @@ public final class AsyncHttpClientConfigDefaults {
 
     public static boolean defaultUseProxySelector() {
         return AsyncHttpClientConfigHelper.getAsyncHttpClientConfig().getBoolean(ASYNC_CLIENT_CONFIG_ROOT + USE_PROXY_SELECTOR_CONFIG);
+    }
+
+    public static boolean defaultSocks5RemoteDnsEnabled() {
+        return AsyncHttpClientConfigHelper.getAsyncHttpClientConfig().getBoolean(ASYNC_CLIENT_CONFIG_ROOT + SOCKS5_REMOTE_DNS_ENABLED_CONFIG);
     }
 
     public static boolean defaultUseProxyProperties() {
