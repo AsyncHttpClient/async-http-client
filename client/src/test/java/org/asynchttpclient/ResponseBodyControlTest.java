@@ -433,6 +433,23 @@ public class ResponseBodyControlTest {
     }
 
     @Test
+    public void chunkedResponseTrailersReachTheHandler() throws Exception {
+        AtomicReference<HttpHeaders> trailers = new AtomicReference<>();
+        try (AsyncHttpClient client = asyncHttpClient(config().setRequestTimeout(Duration.ofSeconds(10)))) {
+            Response response = client.prepareGet(url("/trailers")).execute(new AsyncCompletionHandlerBase() {
+                @Override
+                public State onTrailingHeadersReceived(HttpHeaders headers) {
+                    trailers.set(headers);
+                    return State.CONTINUE;
+                }
+            }).get(5, SECONDS);
+
+            assertEquals("last", response.getResponseBody());
+            assertEquals("present", trailers.get().get("test-trailer"));
+        }
+    }
+
+    @Test
     public void responseBodyControlIsProvidedForAnEmptyResponse() throws Exception {
         try (AsyncHttpClient client = asyncHttpClient(config().setRequestTimeout(Duration.ofSeconds(10)))) {
             RecordingHandler handler = new RecordingHandler(false);
