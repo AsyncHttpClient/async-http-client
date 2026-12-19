@@ -218,7 +218,15 @@ public final class ThreadSafeCookieStore implements CookieStore {
         }
         // RFC 6265 section 5.1.3: the suffix branch only applies to a host name, not an IP address. Otherwise
         // Domain=1 from 198.51.100.1 reaches every address ending in .1.
-        return !isIpAddressLiteral(requestDomain) && requestDomain.endsWith('.' + cookieDomain);
+        return isDotSuffix(cookieDomain, requestDomain) && !isIpAddressLiteral(requestDomain);
+    }
+
+    // requestDomain.endsWith('.' + cookieDomain) without building that string: shadowsSecureCookie runs this
+    // for every domain in the jar.
+    private static boolean isDotSuffix(String cookieDomain, String requestDomain) {
+        int dot = requestDomain.length() - cookieDomain.length() - 1;
+        return dot >= 0 && requestDomain.charAt(dot) == '.'
+                && requestDomain.regionMatches(dot + 1, cookieDomain, 0, cookieDomain.length());
     }
 
     /**
