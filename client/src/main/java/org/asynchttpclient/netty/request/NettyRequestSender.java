@@ -178,7 +178,7 @@ public final class NettyRequestSender {
         }
 
         validateWebSocketRequest(request, asyncHandler);
-        NettyRequestFactory.checkContentLength(request);
+        @Nullable byte[] stringBytes = NettyRequestFactory.checkContentLength(request);
         ProxyServer proxyServer = getProxyServer(config, request);
         if (future != null) {
             if (request == future.getTargetRequest()) {
@@ -190,7 +190,9 @@ public final class NettyRequestSender {
             if (!sameProxy(previous, proxyServer)) {
                 if (request == future.getTargetRequest()
                         && !(future.isReuseChannel() && Channels.isChannelActive(future.channel()))) {
-                    request = moveToProxy(request, future, proxyServer);
+                    Request moved = moveToProxy(request, future, proxyServer);
+                    stringBytes = moved == request ? stringBytes : null;
+                    request = moved;
                 } else {
                     // Only an attempt that sends the target itself follows the selector. One that answers a 401 or
                     // a 407, or enters a tunnel just opened, goes back the way it came, and a channel held for this
@@ -217,7 +219,7 @@ public final class NettyRequestSender {
             boolean overrideMatchesBase = future != null && future.getRoundRobinBaseUri() != null
                     && request.getUri().isSameBase(future.getRoundRobinBaseUri());
             if (isDirectConnection(request, proxyServer) && !overrideMatchesBase) {
-                return sendRequestRoundRobin(request, asyncHandler, future, proxyServer);
+                return sendRequestRoundRobin(request, asyncHandler, future, proxyServer, stringBytes);
             }
             if (!overrideMatchesBase && future != null && future.getRoundRobinBaseUri() != null) {
                 // a reused future carries round-robin state for a different base (cross-host redirect, or
@@ -232,14 +234,14 @@ public final class NettyRequestSender {
             // Proxy with HTTPS or WebSocket: CONNECT for sure
             if ((future != null && future.isConnectAllowed()) || CONNECT.equals(request.getMethod())) {
                 // Perform CONNECT, as the retry of a 407 does
-                return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, true);
+                return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, true, null);
             } else {
                 // CONNECT will depend on if we can pool or connection or if we have to open a new one
-                return sendRequestThroughProxy(request, asyncHandler, future, proxyServer);
+                return sendRequestThroughProxy(request, asyncHandler, future, proxyServer, stringBytes);
             }
         } else {
             // no CONNECT for sure
-            return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, false);
+            return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, false, stringBytes);
         }
     }
 
@@ -304,8 +306,9 @@ public final class NettyRequestSender {
      * an IP-aware partition key, then run the normal reuse-or-connect logic.
      */
     private <T> ListenableFuture<T> sendRequestRoundRobin(Request request, AsyncHandler<T> asyncHandler, NettyResponseFuture<T> future,
-                                                          ProxyServer proxyServer) {
-        NettyResponseFuture<T> newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, false);
+                                                          ProxyServer proxyServer, @Nullable byte[] stringBytes) {
+        NettyResponseFuture<T> newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, false,
+                stringBytes);
         Uri uri = request.getUri();
         String host = uri.getHost();
 
@@ -392,7 +395,8 @@ public final class NettyRequestSender {
      * channel closed by the server by the time we build the request
      */
     private <T> ListenableFuture<T> sendRequestWithCertainForceConnect(Request request, AsyncHandler<T> asyncHandler, NettyResponseFuture<T> future,
-                                                                       ProxyServer proxyServer, boolean performConnectRequest) {
+                                                                       ProxyServer proxyServer, boolean performConnectRequest,
+                                                                       @Nullable byte[] stringBytes) {
         // A CONNECT is for the proxy, so it goes on the proxy connection this future holds or on a new one. The pool
         // holds tunnels under this key, and the far end of a tunnel is the origin, as it is for a held channel once
         // a CONNECT on it succeeded.
@@ -408,14 +412,14 @@ public final class NettyRequestSender {
         }
         if (Channels.isChannelActive(channel)) {
             NettyResponseFuture<T> newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future,
-                    proxyServer, performConnectRequest, channel);
+                    proxyServer, performConnectRequest, channel, stringBytes);
             return sendRequestWithOpenChannel(newFuture, asyncHandler, channel);
         } else {
             // A new channel is not expected when performConnectRequest is false. We need to
             // revisit the condition of sending
             // the CONNECT request to the new channel.
             NettyResponseFuture<T> newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future,
-                    proxyServer, needConnect(request, proxyServer));
+                    proxyServer, needConnect(request, proxyServer), stringBytes);
             return sendRequestWithNewChannel(request, proxyServer, newFuture, asyncHandler);
         }
     }
@@ -428,7 +432,8 @@ public final class NettyRequestSender {
     private <T> ListenableFuture<T> sendRequestThroughProxy(Request request,
                                                             AsyncHandler<T> asyncHandler,
                                                             NettyResponseFuture<T> future,
-                                                            ProxyServer proxyServer) {
+                                                            ProxyServer proxyServer,
+                                                            @Nullable byte[] stringBytes) {
 
         NettyResponseFuture<T> newFuture = null;
         for (int i = 0; i < 3; i++) {
@@ -439,7 +444,7 @@ public final class NettyRequestSender {
             }
 
             if (newFuture == null) {
-                newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, false, channel);
+                newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, false, channel, stringBytes);
             }
 
             if (Channels.isChannelActive(channel)) {
@@ -450,7 +455,7 @@ public final class NettyRequestSender {
         }
 
         // couldn't poll an active channel
-        newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, true);
+        newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, true, null);
         return sendRequestWithNewChannel(request, proxyServer, newFuture, asyncHandler);
     }
 
@@ -466,11 +471,12 @@ public final class NettyRequestSender {
      */
     private <T> NettyResponseFuture<T> newNettyRequestAndResponseFuture(Request request, AsyncHandler<T> asyncHandler,
                                                                         NettyResponseFuture<T> future, ProxyServer proxyServer,
-                                                                        boolean performConnectRequest, Channel channel) {
+                                                                        boolean performConnectRequest, Channel channel,
+                                                                        @Nullable byte[] stringBytes) {
         boolean polled = channel != null && !ChannelManager.isHttp2(channel)
                 && !(future != null && future.isReuseChannel() && channel == future.channel());
         try {
-            return newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, performConnectRequest);
+            return newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, performConnectRequest, stringBytes);
         } catch (Throwable t) {
             if (polled) {
                 // Now rather than once the close completes: the next request can come first, even from onThrowable.
@@ -482,7 +488,8 @@ public final class NettyRequestSender {
     }
 
     private <T> NettyResponseFuture<T> newNettyRequestAndResponseFuture(final Request request, final AsyncHandler<T> asyncHandler, NettyResponseFuture<T> originalFuture,
-                                                                        ProxyServer proxy, boolean performConnectRequest) {
+                                                                        ProxyServer proxy, boolean performConnectRequest,
+                                                                        @Nullable byte[] stringBytes) {
         Realm realm;
         if (originalFuture != null) {
             realm = originalFuture.getRealm();
@@ -500,7 +507,8 @@ public final class NettyRequestSender {
             proxyRealm = proxy.getRealm();
         }
 
-        NettyRequest nettyRequest = requestFactory.newNettyRequest(request, performConnectRequest, proxy, realm, proxyRealm);
+        NettyRequest nettyRequest = requestFactory.newNettyRequest(request, performConnectRequest, proxy, realm, proxyRealm,
+                stringBytes);
         if (originalFuture == null) {
             NettyResponseFuture<T> future = newNettyResponseFuture(request, asyncHandler, nettyRequest, proxy);
             future.setRealm(realm);
@@ -1724,7 +1732,7 @@ public final class NettyRequestSender {
             return true;
         }
         try {
-            newNettyRequestAndResponseFuture(request, asyncHandler, future, proxy, false);
+            newNettyRequestAndResponseFuture(request, asyncHandler, future, proxy, false, null);
             return true;
         } catch (Throwable t) {
             abort(null, future, getCause(t));
