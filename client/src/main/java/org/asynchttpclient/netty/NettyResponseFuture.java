@@ -108,7 +108,7 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
     // never had, a step forward would abort it on a healthy connection. Elapsed time is measured from here.
     private final long startNanos = System.nanoTime();
     private final ChannelPoolPartitioning connectionPoolPartitioning;
-    private final ConnectionSemaphore connectionSemaphore;
+    private final @Nullable ConnectionSemaphore connectionSemaphore;
     // Not final: a filter replay can retarget this future at a different origin, reached through a
     // different proxy or none at all. It feeds basePartitionKeyCache, so it has to move with the target.
     private ProxyServer proxyServer;

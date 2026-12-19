@@ -29,6 +29,7 @@ import org.asynchttpclient.netty.timeout.TimeoutsHolder;
 import org.asynchttpclient.proxy.ProxyServer;
 import org.asynchttpclient.proxy.ProxyType;
 import org.asynchttpclient.uri.Uri;
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,7 +48,7 @@ public final class NettyConnectListener<T> {
     private final NettyRequestSender requestSender;
     private final NettyResponseFuture<T> future;
     private final ChannelManager channelManager;
-    private final ConnectionSemaphore connectionSemaphore;
+    private final @Nullable ConnectionSemaphore connectionSemaphore;
     // Shared by the addresses one connect fails over, but only the one that connects reaches writeRequest.
     private volatile boolean requestWritten;
 
@@ -99,7 +100,7 @@ public final class NettyConnectListener<T> {
         // request's object graph for the lifetime of a long-lived (HTTP/2) connection.
         final ConnectionSemaphore semaphore = connectionSemaphore;
         final Object partitionKeyLock = semaphore != null ? future.takePartitionKeyLock() : null;
-        final AtomicReference<Object> permit = new AtomicReference<>(partitionKeyLock);
+        final @Nullable AtomicReference<Object> permit = partitionKeyLock != null ? new AtomicReference<>(partitionKeyLock) : null;
         if (partitionKeyLock != null) {
             // Also reachable from the channel, so an abort can return the permit before it tells the handler.
             Channels.setPermitRelease(channel, () -> releasePermitOnce(semaphore, permit));
@@ -331,7 +332,10 @@ public final class NettyConnectListener<T> {
      * push the semaphore above {@code maxConnectionsPerHost}, and an unmatched one can prematurely
      * prune a live entry from the per-host map.
      */
-    private static void releasePermitOnce(ConnectionSemaphore semaphore, AtomicReference<Object> permit) {
+    private static void releasePermitOnce(@Nullable ConnectionSemaphore semaphore, @Nullable AtomicReference<Object> permit) {
+        if (permit == null) {
+            return;
+        }
         Object partitionKeyLock = permit.getAndSet(null);
         if (partitionKeyLock != null && semaphore != null) {
             semaphore.releaseChannelLock(partitionKeyLock);
@@ -350,7 +354,8 @@ public final class NettyConnectListener<T> {
      * a further request fails to acquire a permit and multiplexes onto a sibling-IP connection via
      * {@link ChannelManager#pollHttp2SiblingConnection(Object)} rather than opening another (issue #2214).
      */
-    private void registerHttp2AndManageSemaphore(Channel channel, ConnectionSemaphore semaphore, AtomicReference<Object> permit) {
+    private void registerHttp2AndManageSemaphore(Channel channel, @Nullable ConnectionSemaphore semaphore,
+                                                 @Nullable AtomicReference<Object> permit) {
         // Register under the future's partition key so the H2 connection is found by the same key the
         // pool is polled with, including the IP-aware key used by LoadBalance.ROUND_ROBIN. Read the key
         // once: it is volatile (repinned on IP failover) and both uses below must agree.
