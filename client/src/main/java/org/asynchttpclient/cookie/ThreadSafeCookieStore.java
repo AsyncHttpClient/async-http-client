@@ -58,6 +58,10 @@ public final class ThreadSafeCookieStore implements CookieStore {
     // granular (so it ties under a flood) and wall-clock based (an NTP step backward would reorder it).
     private final AtomicLong cookieSequence = new AtomicLong();
     private final LongSupplier clock;
+    // Set before the first cookie is stored and never cleared, so get can skip the lookup for a client that
+    // never received one. Not cookieJar.isEmpty(): under concurrent updates it is an estimate and can read
+    // empty while this host's bucket is present.
+    private volatile boolean everStored;
 
     public ThreadSafeCookieStore() {
         this(System::currentTimeMillis);
@@ -78,8 +82,10 @@ public final class ThreadSafeCookieStore implements CookieStore {
 
     @Override
     public List<Cookie> get(Uri uri) {
-        String domain = requestDomain(uri);
-        return get(domain, requestPath(uri), uri.isSecured(), isSecureContext(uri, domain));
+        if (!everStored) {
+            return Collections.emptyList();
+        }
+        return get(uri, requestDomain(uri), requestPath(uri));
     }
 
     @Override
@@ -339,6 +345,9 @@ public final class ThreadSafeCookieStore implements CookieStore {
         if (hasCookieExpired(cookie, 0)) {
             cookieJar.getOrDefault(keyDomain, Collections.emptyMap()).remove(key);
         } else {
+            if (!everStored) {
+                everStored = true;
+            }
             final Map<CookieKey, StoredCookie> innerMap = cookieJar.computeIfAbsent(keyDomain, domain -> new ConcurrentHashMap<>());
             innerMap.put(key, new StoredCookie(cookie, hostOnly, cookie.maxAge() != Cookie.UNDEFINED_MAX_AGE, clock.getAsLong(),
                     cookieSequence.getAndIncrement(), requestSecure, requestTls));
@@ -412,7 +421,12 @@ public final class ThreadSafeCookieStore implements CookieStore {
         return false;
     }
 
-    private List<Cookie> get(String domain, String path, boolean tls, boolean secure) {
+    private List<Cookie> get(Uri uri, String domain, String path) {
+        boolean tls = uri.isSecured();
+        // Resolved at the first bucket found: on plaintext it parses the host as an address, and a host
+        // with no bucket in its domain chain never needs it.
+        boolean secure = false;
+        boolean secureResolved = false;
         boolean exactDomainMatch = true;
         String subDomain = domain;
         List<Map.Entry<CookieKey, StoredCookie>> results = null;
@@ -421,17 +435,17 @@ public final class ThreadSafeCookieStore implements CookieStore {
         boolean walkParents = !isIpAddressLiteral(domain);
 
         while (MiscUtils.isNonEmpty(subDomain)) {
-            // Lazily allocate a single result list and append matches straight into it; an imperative
-            // scan avoids the per-sub-domain-level Stream pipeline (filter/map stages, two capturing
-            // lambdas, a spliterator and the Collectors.toList intermediate list) that this ran on every
-            // cookie-enabled request.
-            if (results == null) {
-                results = new ArrayList<>(4);
-            }
-            int from = results.size();
-            collectStoredCookies(subDomain, path, tls, secure, exactDomainMatch, results);
-            if (results.size() - from > 1) {
-                results.subList(from, results.size()).sort(LONGER_PATH_FIRST);
+            Map<CookieKey, StoredCookie> bucket = cookieJar.get(subDomain);
+            if (bucket != null) {
+                if (!secureResolved) {
+                    secure = isSecureContext(uri, domain);
+                    secureResolved = true;
+                }
+                int from = results == null ? 0 : results.size();
+                results = collectStoredCookies(bucket, path, tls, secure, exactDomainMatch, results);
+                if (results != null && results.size() - from > 1) {
+                    results.subList(from, results.size()).sort(LONGER_PATH_FIRST);
+                }
             }
             if (!walkParents) {
                 break;
@@ -440,7 +454,7 @@ public final class ThreadSafeCookieStore implements CookieStore {
             exactDomainMatch = false;
         }
 
-        if (results == null || results.isEmpty()) {
+        if (results == null) {
             return Collections.emptyList();
         }
         if (results.size() == 1) {
@@ -472,13 +486,9 @@ public final class ThreadSafeCookieStore implements CookieStore {
                     .reversed()
                     .thenComparingLong(entry -> entry.getValue().seq);
 
-    private void collectStoredCookies(String domain, String path, boolean tls, boolean secure, boolean isExactMatch,
-                                      List<Map.Entry<CookieKey, StoredCookie>> out) {
-        final Map<CookieKey, StoredCookie> innerMap = cookieJar.get(domain);
-        if (innerMap == null) {
-            return;
-        }
-
+    private @Nullable List<Map.Entry<CookieKey, StoredCookie>> collectStoredCookies(
+            Map<CookieKey, StoredCookie> innerMap, String path, boolean tls, boolean secure, boolean isExactMatch,
+            @Nullable List<Map.Entry<CookieKey, StoredCookie>> out) {
         for (Map.Entry<CookieKey, StoredCookie> entry : innerMap.entrySet()) {
             CookieKey key = entry.getKey();
             StoredCookie storedCookie = entry.getValue();
@@ -486,9 +496,13 @@ public final class ThreadSafeCookieStore implements CookieStore {
                     && (isExactMatch || !storedCookie.hostOnly)
                     && pathsMatch(key.path, path)
                     && (tls || !storedCookie.cookie.isSecure() || (secure && !storedCookie.overTls))) {
+                if (out == null) {
+                    out = new ArrayList<>(4);
+                }
                 out.add(entry);
             }
         }
+        return out;
     }
 
     private void removeExpired() {

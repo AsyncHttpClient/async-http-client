@@ -20,9 +20,11 @@ import io.netty.handler.codec.http.cookie.Cookie;
 import org.asynchttpclient.uri.Uri;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -196,5 +198,120 @@ public class ThreadSafeCookieStoreGetTest {
 
         List<Cookie> result = store.get(Uri.create("http://www.bar.com/"));
         assertTrue(result.isEmpty(), "no cookies should match an unrelated domain");
+    }
+
+    private static final String[] UNRELATED_HOSTS = {
+            "http://www.bar.com/", "https://www.bar.com/",
+            "http://api.eu.service.bar.org/x", "https://api.eu.service.bar.org/x",
+            "http://192.0.2.10/", "https://192.0.2.10/",
+            "http://localhost/", "http://127.0.0.1/",
+    };
+
+    @Test
+    public void anEmptyJarReturnsNothingForAnyHost() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        for (String url : UNRELATED_HOSTS) {
+            assertTrue(store.get(Uri.create(url)).isEmpty(), url);
+        }
+    }
+
+    @Test
+    public void aClearedJarReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri uri = Uri.create("http://www.foo.com/");
+        store.add(uri, ClientCookieDecoder.LAX.decode("ALPHA=VALUE1; Path=/"));
+        store.clear();
+
+        assertTrue(store.get(uri).isEmpty());
+    }
+
+    @Test
+    public void aPopulatedJarReturnsNothingForAnUnrelatedHost() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("https://www.foo.com/"), ClientCookieDecoder.LAX.decode("TLS=V; Secure; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("HOST=V; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("PARENT=V; Domain=foo.com; Path=/"));
+        store.add(Uri.create("http://198.51.100.7/"), ClientCookieDecoder.LAX.decode("IP=V; Path=/"));
+
+        for (String url : UNRELATED_HOSTS) {
+            assertTrue(store.get(Uri.create(url)).isEmpty(), url);
+        }
+        assertEquals(setOf("TLS=V", "HOST=V", "PARENT=V"), namesValues(store.get(Uri.create("https://www.foo.com/"))));
+        assertEquals(setOf("HOST=V", "PARENT=V"), namesValues(store.get(Uri.create("http://www.foo.com/"))));
+        assertEquals(setOf("PARENT=V"), namesValues(store.get(Uri.create("http://api.eu.foo.com/"))));
+        assertEquals(setOf("IP=V"), namesValues(store.get(Uri.create("http://198.51.100.7/"))));
+    }
+
+    @Test
+    public void aBucketWithNoMatchReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("https://www.foo.com/"), ClientCookieDecoder.LAX.decode("TLS=V; Secure; Path=/"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("DEEP=V; Path=/deep"));
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("HOST=V; Path=/"));
+
+        assertEquals(setOf("DEEP=V", "HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/deep"))));
+        assertEquals(setOf("HOST=V"), namesValues(store.get(Uri.create("http://www.foo.com/x"))));
+        assertTrue(store.get(Uri.create("http://sub.www.foo.com/deep")).isEmpty(), "host-only cookies only");
+    }
+
+    @Test
+    public void aBucketWhoseCookiesAllFailThePathReturnsNothing() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        store.add(Uri.create("http://www.foo.com/"), ClientCookieDecoder.LAX.decode("DEEP=V; Path=/deep"));
+
+        assertTrue(store.get(Uri.create("http://www.foo.com/x")).isEmpty());
+        assertEquals(setOf("DEEP=V"), namesValues(store.get(Uri.create("http://www.foo.com/deep"))));
+    }
+
+    @Test
+    public void matchesFoundOnlyInAParentBucketKeepTheirPathOrder() {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri host = Uri.create("http://www.foo.com/");
+        store.add(host, ClientCookieDecoder.LAX.decode("HOSTONLY=V; Path=/elsewhere"));
+        // The bucket iterates SHALLOW first, so only the path sort puts DEEPER ahead of it.
+        store.add(host, ClientCookieDecoder.LAX.decode("SHALLOW=V; Domain=foo.com; Path=/a"));
+        store.add(host, ClientCookieDecoder.LAX.decode("DEEPER=V; Domain=foo.com; Path=/a/b"));
+
+        List<String> names = new ArrayList<>();
+        for (Cookie cookie : store.get(Uri.create("http://www.foo.com/a/b/c"))) {
+            names.add(cookie.name());
+        }
+        assertEquals(List.of("DEEPER", "SHALLOW"), names);
+    }
+
+    @Test
+    public void aHostCookieIsFoundWhileOtherDomainsComeAndGo() throws Exception {
+        ThreadSafeCookieStore store = new ThreadSafeCookieStore();
+        Uri host = Uri.create("http://www.foo.com/");
+        store.add(host, ClientCookieDecoder.LAX.decode("SESSION=V; Path=/"));
+
+        AtomicBoolean stop = new AtomicBoolean();
+        List<Thread> churners = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            String name = "other" + t;
+            Uri other = Uri.create("http://" + name + ".example/");
+            Thread churner = new Thread(() -> {
+                while (!stop.get()) {
+                    store.add(other, ClientCookieDecoder.LAX.decode(name + "=V; Path=/"));
+                    store.remove(cookie -> cookie.name().equals(name));
+                }
+            });
+            churners.add(churner);
+            churner.start();
+        }
+        int misses = 0;
+        try {
+            for (int i = 0; i < 2_000_000; i++) {
+                if (store.get(host).isEmpty()) {
+                    misses++;
+                }
+            }
+        } finally {
+            stop.set(true);
+            for (Thread churner : churners) {
+                churner.join();
+            }
+        }
+        assertEquals(0, misses, "gets that missed the host's own cookie");
     }
 }

@@ -76,4 +76,46 @@ public class CookieStoreGetBenchmark {
     public List<Cookie> get() {
         return store.get(requestUri);
     }
+
+    /**
+     * A request whose host has no cookie: either nothing was ever stored, the common case for an API
+     * client on the default store, or the jar holds only another host's cookies. Plain {@code http},
+     * so a lookup that resolves the secure context parses the host as an address. Its own class, so
+     * these cases do not run once per {@code cookiesPerDomain}.
+     */
+    @State(Scope.Thread)
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    public static class NoMatch {
+        @Param({"api.eu.service.example.org", "192.0.2.10"})
+        public String host;
+
+        private final ThreadSafeCookieStore emptyStore = new ThreadSafeCookieStore();
+        private final ThreadSafeCookieStore populatedStore = new ThreadSafeCookieStore();
+        private Uri requestUri;
+
+        @Setup(Level.Trial)
+        public void setup() {
+            Uri other = Uri.create("http://www.example.com/");
+            for (int i = 0; i < 5; i++) {
+                populatedStore.add(other, new DefaultCookie("cookie" + i, "value" + i));
+            }
+            DefaultCookie parent = new DefaultCookie("parent", "v");
+            parent.setDomain("example.com");
+            populatedStore.add(other, parent);
+            populatedStore.add(Uri.create("http://198.51.100.7/"), new DefaultCookie("ip", "v"));
+
+            requestUri = Uri.create("http://" + host + "/v1/items");
+        }
+
+        @Benchmark
+        public List<Cookie> emptyJar() {
+            return emptyStore.get(requestUri);
+        }
+
+        @Benchmark
+        public List<Cookie> unrelatedHost() {
+            return populatedStore.get(requestUri);
+        }
+    }
 }
