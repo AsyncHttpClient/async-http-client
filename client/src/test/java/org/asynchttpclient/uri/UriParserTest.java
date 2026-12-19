@@ -18,8 +18,11 @@ package org.asynchttpclient.uri;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class UriParserTest {
 
@@ -117,5 +120,96 @@ public class UriParserTest {
     public void testRelativeURLWithOneTrailingDot() {
         Uri context = new Uri("https", null, "example.com", 80, "/path", "q=2", null);
         validateAgainstRelativeURI(context, "https://example.com:80/path?q=2", "./relative/url/.");
+    }
+
+    private static UriParser parse(String url) {
+        return UriParser.parse(null, url);
+    }
+
+    @Test
+    public void testMixedCaseSchemesAreLowerCased() {
+        assertEquals("http", parse("HTTP://example.com/").scheme);
+        assertEquals("https", parse("Https://example.com/").scheme);
+        assertEquals("ws", parse("wS://example.com/").scheme);
+        assertEquals("wss", parse("WsS://example.com/").scheme);
+        assertEquals("ftp", parse("FTP://example.com/").scheme);
+        assertEquals("http", parse("url:HtTp://example.com/").scheme);
+    }
+
+    @Test
+    public void testUnusualSchemes() {
+        assertEquals("a1b2", parse("A1b2://example.com/").scheme);
+        assertEquals("httpss", parse("httpss://example.com/").scheme);
+        assertEquals("htt", parse("htt://example.com/").scheme);
+        // Non-ASCII letters pass isValidProtocol; only ASCII may fold to a well-known scheme.
+        assertEquals("\u00e4bc", parse("\u00c4BC://example.com/").scheme);
+        assertEquals("http\u017f", parse("http\u017f://example.com/").scheme);
+        assertEquals("ws\u017f", parse("WS\u017f://example.com/").scheme);
+        assertEquals("a\u0661", parse("A\u0661://example.com/").scheme);
+    }
+
+    @Test
+    public void testSchemeLowerCasingDoesNotDependOnTheDefaultLocale() {
+        Locale original = Locale.getDefault();
+        try {
+            Locale.setDefault(new Locale("tr", "TR"));
+            assertEquals("file", parse("FILE://example.com/").scheme);
+            assertEquals("https", parse("HTTPS://example.com/").scheme);
+        } finally {
+            Locale.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testInvalidSchemeCandidatesAreNotSchemes() {
+        assertNull(parse("git+ssh://example.com/").scheme);
+        assertNull(parse("a1.b-c://example.com/").scheme);
+        assertNull(parse("1http://example.com/").scheme);
+        assertNull(parse("://example.com/").scheme);
+        assertNull(parse("/path:x").scheme);
+        assertEquals("/a1.b-c:x", parse("a1.b-c:x").path);
+    }
+
+    @Test
+    public void testExplicitPorts() {
+        assertEquals(0, parse("http://example.com:0/").port);
+        assertEquals(65535, parse("http://example.com:65535/").port);
+        assertEquals(8080, parse("http://user@example.com:8080/").port);
+        assertEquals(80, parse("http://example.com:+80/").port);
+        assertEquals(-1, parse("http://example.com:-1/").port);
+        assertEquals(80, parse("http://example.com:\u0668\u0660/").port);
+
+        UriParser emptyPort = parse("http://example.com:/path");
+        assertEquals(-1, emptyPort.port);
+        assertEquals("example.com", emptyPort.host);
+    }
+
+    @Test
+    public void testIpv6Ports() {
+        UriParser noPort = parse("http://[::1]/path");
+        assertEquals("[::1]", noPort.host);
+        assertEquals(-1, noPort.port);
+
+        UriParser withPort = parse("http://[::1]:8080/path");
+        assertEquals("[::1]", withPort.host);
+        assertEquals(8080, withPort.port);
+
+        UriParser emptyPort = parse("http://[::1]:/path");
+        assertEquals("[::1]", emptyPort.host);
+        assertEquals(-1, emptyPort.port);
+    }
+
+    @Test
+    public void testMalformedPorts() {
+        assertEquals("For input string: \"abc\"",
+                assertThrows(NumberFormatException.class, () -> parse("http://example.com:abc/")).getMessage());
+        assertEquals("For input string: \"99999999999\"",
+                assertThrows(NumberFormatException.class, () -> parse("http://example.com:99999999999/")).getMessage());
+        assertEquals("For input string: \"+\"",
+                assertThrows(NumberFormatException.class, () -> parse("http://example.com:+/")).getMessage());
+        assertEquals("For input string: \"abc\"",
+                assertThrows(NumberFormatException.class, () -> parse("http://[::1]:abc/")).getMessage());
+        assertEquals("Invalid port number :-2",
+                assertThrows(IllegalArgumentException.class, () -> parse("http://example.com:-2/")).getMessage());
     }
 }
