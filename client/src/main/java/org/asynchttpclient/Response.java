@@ -28,6 +28,7 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -231,7 +232,10 @@ public interface Response {
     SocketAddress getLocalAddress();
 
     class ResponseBuilder {
-        private final List<HttpResponseBodyPart> bodyParts = new ArrayList<>(1);
+        // Most responses carry no body part or one, so the first is held on its own and a list is filled only
+        // once a second arrives; from then on the list holds every part, the first included.
+        private @Nullable HttpResponseBodyPart firstBodyPart;
+        private @Nullable List<HttpResponseBodyPart> bodyParts;
         private @Nullable HttpResponseStatus status;
         private @Nullable HttpHeaders headers;
 
@@ -248,7 +252,19 @@ public interface Response {
          */
         public void accumulate(HttpResponseBodyPart bodyPart) {
             if (bodyPart.length() > 0) {
-                bodyParts.add(bodyPart);
+                HttpResponseBodyPart first = firstBodyPart;
+                if (first == null) {
+                    firstBodyPart = bodyPart;
+                } else {
+                    List<HttpResponseBodyPart> parts = bodyParts;
+                    if (parts == null) {
+                        parts = bodyParts = new ArrayList<>(4);
+                    }
+                    if (parts.isEmpty()) {
+                        parts.add(first);
+                    }
+                    parts.add(bodyPart);
+                }
             }
         }
 
@@ -258,16 +274,28 @@ public interface Response {
          * @return a {@link Response} instance
          */
         public @Nullable Response build() {
-            // A copy: reset() clears this list, and a builder may build more than once, so a response that held
-            // the builder's own list would lose its body or take on the next response's.
-            return status == null ? null : new NettyResponse(status, headers, new ArrayList<>(bodyParts));
+            return status == null ? null : new NettyResponse(status, headers, bodyParts());
+        }
+
+        // A list of the response's own: reset() clears bodyParts, and a builder may build more than once, so a
+        // response that held the builder's list would lose its body or take on the next response's.
+        private List<HttpResponseBodyPart> bodyParts() {
+            HttpResponseBodyPart first = firstBodyPart;
+            if (first == null) {
+                return Collections.emptyList();
+            }
+            List<HttpResponseBodyPart> parts = bodyParts;
+            return parts == null || parts.isEmpty() ? Collections.singletonList(first) : new ArrayList<>(parts);
         }
 
         /**
          * Reset the internal state of this builder.
          */
         public void reset() {
-            bodyParts.clear();
+            firstBodyPart = null;
+            if (bodyParts != null) {
+                bodyParts.clear();
+            }
             status = null;
             headers = null;
         }
