@@ -42,6 +42,7 @@ import org.asynchttpclient.netty.NettyResponseStatus;
 import org.asynchttpclient.netty.channel.ChannelManager;
 import org.asynchttpclient.netty.channel.Channels;
 import org.asynchttpclient.netty.request.NettyRequestSender;
+import org.asynchttpclient.util.HttpConstants;
 
 import java.io.IOException;
 import java.util.Map;
@@ -170,6 +171,22 @@ public final class Http2Handler extends AsyncHttpClientHandler {
             return;
         }
 
+        // RFC 9113 section 8.1.1: a response whose content length does not equal the sum of its DATA frame
+        // payload lengths is malformed, and a malformed response must be failed as a stream error. Netty's
+        // decoder keeps that running total, but skips the comparison entirely once a client response ended
+        // with nothing received, so AHC has to fail a response that declared content and delivered none.
+        // Remembered here and re-checked wherever the stream can end, since the frame that ends it carries
+        // no content in any of those cases. A response ending on THIS frame is caught before the interceptor
+        // chain, so a malformed one cannot drive a redirect, an auth retry or a CookieStore write; one that
+        // ends on a later frame has already been through the chain, exactly as it would over HTTP/1.1, where
+        // a body short of its declared length is only detectable once the response ends.
+        Http2ContentLengthTracker contentLength = Http2ContentLengthTracker.of(channel);
+        contentLength.onResponseHeaders(statusCode, responseHeaders.get(HttpHeaderNames.CONTENT_LENGTH),
+                HttpConstants.Methods.HEAD.equals(future.getCurrentRequest().getMethod()));
+        if (headersFrame.isEndStream()) {
+            failIfContentWithheld(contentLength);
+        }
+
         if (!interceptors.exitAfterIntercept(channel, future, handler, syntheticResponse, status, responseHeaders)) {
             // A 100 that the interceptor chain did not consume (no Expect/100-continue in flight) is still
             // interim and must not be delivered to the AsyncHandler as the final status — that would fire
@@ -215,6 +232,14 @@ public final class Http2Handler extends AsyncHttpClientHandler {
         boolean last = dataFrame.isEndStream();
         ByteBuf data = dataFrame.content();
 
+        Http2ContentLengthTracker contentLength = Http2ContentLengthTracker.of(channel);
+        if (data.isReadable()) {
+            contentLength.contentReceived();
+        }
+        if (last) {
+            failIfContentWithheld(contentLength);
+        }
+
         if (data.isReadable() || last) {
             HttpResponseBodyPart bodyPart = config.getResponseBodyPartFactory().newResponseBodyPart(data, last);
             boolean abort = handler.onBodyPartReceived(bodyPart) == State.ABORT;
@@ -234,6 +259,10 @@ public final class Http2Handler extends AsyncHttpClientHandler {
      */
     private void handleHttp2TrailingHeadersFrame(Http2HeadersFrame headersFrame, Channel channel,
                                                   NettyResponseFuture<?> future, AsyncHandler<?> handler) throws Exception {
+        if (headersFrame.isEndStream()) {
+            failIfContentWithheld(Http2ContentLengthTracker.of(channel));
+        }
+
         Http2Headers h2Headers = headersFrame.headers();
 
         HttpHeaders trailingHeaders = copyHttp2Trailers(h2Headers);
@@ -275,6 +304,13 @@ public final class Http2Handler extends AsyncHttpClientHandler {
             headers.add(name, entry.getValue());
         }
         return headers;
+    }
+
+    private static void failIfContentWithheld(Http2ContentLengthTracker contentLength) throws IOException {
+        if (contentLength.contentWithheld()) {
+            throw new IOException("HTTP/2 response declared Content-Length "
+                    + contentLength.declaredContentLength() + " but carried no content");
+        }
     }
 
     private static boolean isPermittedTrailingHeader(CharSequence name) {
