@@ -90,6 +90,7 @@ import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultLo
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultRequestTimeout;
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultShutdownQuietPeriod;
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultShutdownTimeout;
+import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultSocks5RemoteDnsEnabled;
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultSoKeepAlive;
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultSoLinger;
 import static org.asynchttpclient.config.AsyncHttpClientConfigDefaults.defaultSoRcvBuf;
@@ -223,6 +224,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
     private final Map<ChannelOption<Object>, Object> channelOptions;
     private final @Nullable EventLoopGroup eventLoopGroup;
     private final @Nullable AddressResolverGroup<InetSocketAddress> addressResolverGroup;
+    private final boolean socks5RemoteDnsEnabled;
     private final boolean useNativeTransport;
     private final boolean useOnlyEpollNativeTransport;
     private final @Nullable ByteBufAllocator allocator;
@@ -339,6 +341,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
                                          Map<ChannelOption<Object>, Object> channelOptions,
                                          @Nullable EventLoopGroup eventLoopGroup,
                                          @Nullable AddressResolverGroup<InetSocketAddress> addressResolverGroup,
+                                         boolean socks5RemoteDnsEnabled,
                                          boolean useNativeTransport,
                                          boolean useOnlyEpollNativeTransport,
                                          @Nullable ByteBufAllocator allocator,
@@ -451,6 +454,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
         this.channelOptions = channelOptions;
         this.eventLoopGroup = eventLoopGroup;
         this.addressResolverGroup = addressResolverGroup;
+        this.socks5RemoteDnsEnabled = socks5RemoteDnsEnabled;
         this.useNativeTransport = useNativeTransport;
         this.useOnlyEpollNativeTransport = useOnlyEpollNativeTransport;
 
@@ -920,6 +924,11 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
     }
 
     @Override
+    public boolean isSocks5RemoteDnsEnabled() {
+        return socks5RemoteDnsEnabled;
+    }
+
+    @Override
     public boolean isUseNativeTransport() {
         return useNativeTransport;
     }
@@ -1083,6 +1092,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
         private final Map<ChannelOption<Object>, Object> channelOptions = new HashMap<>();
         private @Nullable EventLoopGroup eventLoopGroup;
         private @Nullable AddressResolverGroup<InetSocketAddress> addressResolverGroup;
+        private boolean socks5RemoteDnsEnabled = defaultSocks5RemoteDnsEnabled();
         private @Nullable Timer nettyTimer;
         private @Nullable ThreadFactory threadFactory;
         private @Nullable Consumer<Channel> httpAdditionalChannelInitializer;
@@ -1196,6 +1206,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
             channelOptions.putAll(config.getChannelOptions());
             eventLoopGroup = config.getEventLoopGroup();
             addressResolverGroup = config.getAddressResolverGroup();
+            socks5RemoteDnsEnabled = config.isSocks5RemoteDnsEnabled();
             useNativeTransport = config.isUseNativeTransport();
             useOnlyEpollNativeTransport = config.isUseOnlyEpollNativeTransport();
 
@@ -1779,6 +1790,22 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
         }
 
         /**
+         * Enable destination hostname resolution by the SOCKS5 proxy. Disabled by default.
+         * <p>
+         * When enabled, custom per-request name resolvers and the address resolver group are skipped
+         * for the destination host, and {@link AsyncHandler#onTcpConnectAttempt(InetSocketAddress)}
+         * receives an unresolved address. Proxy host resolution is unchanged. IP literals and explicit
+         * request addresses still use numeric addresses. This also applies after redirects.
+         *
+         * @param socks5RemoteDnsEnabled whether the SOCKS5 proxy should resolve destination hostnames
+         * @return the same builder instance
+         */
+        public Builder setSocks5RemoteDnsEnabled(boolean socks5RemoteDnsEnabled) {
+            this.socks5RemoteDnsEnabled = socks5RemoteDnsEnabled;
+            return this;
+        }
+
+        /**
          * Requests a native transport, failing back to NIO if none is available on this platform.
          * <p>
          * Passing {@code false} does not force NIO: when unset, a native transport is still auto-selected
@@ -1934,6 +1961,7 @@ public class DefaultAsyncHttpClientConfig implements AsyncHttpClientConfig {
                     channelOptions.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(channelOptions),
                     eventLoopGroup,
                     addressResolverGroup,
+                    socks5RemoteDnsEnabled,
                     useNativeTransport,
                     useOnlyEpollNativeTransport,
                     allocator,

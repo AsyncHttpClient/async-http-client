@@ -583,6 +583,20 @@ public interface AsyncHttpClientConfig {
     }
 
     /**
+     * Whether SOCKS5 proxies resolve destination hostnames. Disabled by default.
+     * <p>
+     * When enabled, custom name resolvers and address resolver groups are skipped for the destination
+     * host, and {@link AsyncHandler#onTcpConnectAttempt(InetSocketAddress)} receives an unresolved address.
+     * IP literals and explicit request addresses are unaffected.
+     *
+     * @return whether SOCKS5 remote DNS is enabled
+     * @see DefaultAsyncHttpClientConfig.Builder#setSocks5RemoteDnsEnabled(boolean)
+     */
+    default boolean isSocks5RemoteDnsEnabled() {
+        return false;
+    }
+
+    /**
      * Whether a native transport was explicitly requested. Note that {@code false} no longer forces NIO:
      * a native transport is auto-selected whenever its library is on the classpath. Set
      * {@code -Dio.netty.transport.noNative=true} to force NIO.

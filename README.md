@@ -434,7 +434,13 @@ AsyncHttpClient client = asyncHttpClient(config()
         .setRealm(basicAuthRealm("proxyUser", "proxyPassword"))));
 ```
 
-SOCKS4 and SOCKS5 proxies are also supported.
+SOCKS4 and SOCKS5 proxies are also supported. Destination hostnames are resolved
+locally by default, using the configured resolver. To let a SOCKS5 proxy resolve
+destination hostnames, enable `config().setSocks5RemoteDnsEnabled(true)`. This
+skips custom resolvers for the destination host and passes an unresolved address
+to `onTcpConnectAttempt`, including after redirects. Proxy host resolution is
+unchanged. IP literals and explicit request addresses remain numeric; an explicit
+`setAddress(...)` is dropped on cross-origin redirects.
 
 ## Community
 
