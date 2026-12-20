@@ -265,7 +265,6 @@ public class Http1ContentDecompressorTest {
                 TRUNCATED_GZIP));
         bodies.add(new Body("gzip truncated second member", "gzip",
                 concat(gzipText, Arrays.copyOf(gzipRandom, gzipRandom.length / 2)), TRUNCATED_GZIP));
-        bodies.add(new Body("gzip short garbage after member", "gzip", concat(gzipText, new byte[]{'\r', '\n'})));
         bodies.add(new Body("gzip long garbage after member", "gzip", concat(gzipText, TEXT)));
         bodies.add(new Body("deflate corrupt data", "deflate", flipped(deflate(RANDOM, false), 1000)));
         bodies.add(new Body("deflate bad adler", "deflate", flipped(deflate(TEXT, false), -1)));
@@ -1415,10 +1414,19 @@ public class Http1ContentDecompressorTest {
         assertFalse(channel.finishAndReleaseAll());
     }
 
+    // Netty fails such a body since 4.2.22.
+    @Test
+    void acceptsShortGarbageAfterAGzipMember() {
+        byte[] encoded = concat(gzip(TEXT), new byte[]{'\r', '\n'});
+        EmbeddedChannel channel = channel(new Http1ContentDecompressor(false, 0), allocator());
+        assertDecoded(TEXT, exchange(channel, "gzip", encoded, new int[]{encoded.length}, Kind.DIRECT));
+        channel.finishAndReleaseAll();
+    }
+
     @Test
     void aBufferThatCannotGrowFailsLikeNetty() {
         // Since Netty 4.2.19 (netty/netty#17692), output that still fits into the capped buffer is decoded. The stream
-        // is not finished, so the end of the body then fails it as truncated, which Netty's decoder does not check.
+        // is not finished, so the end of the body then fails it as truncated, as Netty's decoder does since 4.2.22.
         byte[] payload = randomBytes(900, 7);
         Outcome fits = cappedBufferOutcome(flushedRawDeflate(payload), "capped buffer, output fits");
         assertArrayEquals(payload, fits.body.toByteArray(), "capped buffer, output fits");
@@ -1443,7 +1451,7 @@ public class Http1ContentDecompressorTest {
         Outcome netty = outcomes.get(0);
         Outcome ahc = outcomes.get(1);
         if (ahc.failure != null && TRUNCATED_DEFLATE.equals(ahc.failure.getMessage())) {
-            assertNull(netty.failure, scenario);
+            assertInstanceOf(DecompressionException.class, netty.failure, scenario);
             assertArrayEquals(netty.body.toByteArray(), ahc.body.toByteArray(), scenario + ": body");
         } else {
             assertSameOutcome(netty, ahc, scenario);
