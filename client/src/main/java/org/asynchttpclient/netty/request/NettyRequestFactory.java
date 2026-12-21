@@ -20,6 +20,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.compression.Brotli;
 import io.netty.handler.codec.compression.Zstd;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultHttpHeadersFactory;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpHeaders;
@@ -489,12 +490,12 @@ public final class NettyRequestFactory {
 
         NettyRequest nettyRequest;
         if (body == null) {
-            HttpRequest httpRequest = new DefaultFullHttpRequest(httpVersion, method, requestUri, Unpooled.EMPTY_BUFFER);
+            HttpRequest httpRequest = fullHttpRequest(httpVersion, method, requestUri, Unpooled.EMPTY_BUFFER);
             nettyRequest = new NettyRequest(httpRequest, null);
 
         } else if (body instanceof NettyDirectBody) {
             ByteBuf buf = ((NettyDirectBody) body).byteBuf();
-            HttpRequest httpRequest = new DefaultFullHttpRequest(httpVersion, method, requestUri, buf);
+            HttpRequest httpRequest = fullHttpRequest(httpVersion, method, requestUri, buf);
             // body is passed as null as it's written directly with the request
             nettyRequest = new NettyRequest(httpRequest, null);
         } else {
@@ -621,6 +622,16 @@ public final class NettyRequestFactory {
         }
 
         return nettyRequest;
+    }
+
+    /**
+     * Same headers and trailers factories as {@code new DefaultFullHttpRequest(version, method, uri, content)}, but the
+     * trailers start at the factory's small initial size: a request rarely carries trailers. They stay mutable, as a
+     * handler may switch the request to chunked and add some before it is written.
+     */
+    private static DefaultFullHttpRequest fullHttpRequest(HttpVersion httpVersion, HttpMethod method, String requestUri, ByteBuf content) {
+        return new DefaultFullHttpRequest(httpVersion, method, requestUri, content,
+                DefaultHttpHeadersFactory.headersFactory().newHeaders(), DefaultHttpHeadersFactory.trailersFactory().newEmptyHeaders());
     }
 
     private static String requestUri(Uri uri, ProxyServer proxyServer, boolean connect) {
