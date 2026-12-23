@@ -28,15 +28,21 @@ import org.eclipse.jetty.server.Request;
 import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.lang.reflect.Field;
 import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH;
 import static io.netty.handler.codec.http.HttpHeaderValues.APPLICATION_OCTET_STREAM;
@@ -49,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -260,6 +267,90 @@ public class BodyDeferringAsyncHandlerTest extends AbstractBasicTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void interruptedOnThrowableDoesNotOverReleaseSemaphoreAndPreservesInterrupt() throws Exception {
+        BodyDeferringAsyncHandler handler = new BodyDeferringAsyncHandler(new ByteArrayOutputStream());
+        Semaphore semaphore = getSemaphore(handler);
+
+        Thread.currentThread().interrupt();
+        boolean interruptPreserved;
+        try {
+            handler.onThrowable(new RuntimeException("boom"));
+            interruptPreserved = Thread.currentThread().isInterrupted();
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertTrue(interruptPreserved);
+        assertEquals(1, semaphore.availablePermits());
+        IOException ex = assertThrows(IOException.class, handler::getResponse);
+        assertEquals("boom", ex.getMessage());
+    }
+
+    @Test
+    public void interruptedOnCompletedDoesNotOverReleaseSemaphoreAndPreservesInterrupt() throws Exception {
+        BodyDeferringAsyncHandler handler = new BodyDeferringAsyncHandler(new ByteArrayOutputStream());
+        Semaphore semaphore = getSemaphore(handler);
+
+        Thread.currentThread().interrupt();
+        boolean interruptPreserved;
+        Response result;
+        try {
+            result = handler.onCompleted();
+            interruptPreserved = Thread.currentThread().isInterrupted();
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertNull(result);
+        assertTrue(interruptPreserved);
+        assertEquals(1, semaphore.availablePermits());
+    }
+
+    @Test
+    public void interruptedGetResponseDoesNotOverReleaseSemaphore() throws Exception {
+        BodyDeferringAsyncHandler handler = new BodyDeferringAsyncHandler(new ByteArrayOutputStream());
+        handler.onThrowable(new RuntimeException("boom"));
+        Semaphore semaphore = getSemaphore(handler);
+
+        // Hold the single permit so the worker thread blocks inside semaphore.acquire() in getResponse().
+        semaphore.acquire();
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread worker = new Thread(() -> {
+            workerStarted.countDown();
+            try {
+                handler.getResponse();
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        try {
+            worker.start();
+            assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!semaphore.hasQueuedThreads() && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertTrue(semaphore.hasQueuedThreads());
+
+            worker.interrupt();
+            worker.join(5000);
+            assertEquals(0, semaphore.availablePermits());
+        } finally {
+            semaphore.release();
+        }
+
+        assertInstanceOf(InterruptedException.class, thrown.get());
+        assertEquals(1, semaphore.availablePermits());
+    }
+
+    private static Semaphore getSemaphore(BodyDeferringAsyncHandler handler) throws Exception {
+        Field semaphoreField = BodyDeferringAsyncHandler.class.getDeclaredField("semaphore");
+        semaphoreField.setAccessible(true);
+        return (Semaphore) semaphoreField.get(handler);
     }
 
     public static class SlowAndBigHandler extends AbstractHandler {
