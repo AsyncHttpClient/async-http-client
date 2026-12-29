@@ -52,9 +52,11 @@ public class TimeoutsHolder {
     // How the read timeout is armed. Separate: on an entry of its own. Pending: start armed the request
     // timeout's entry for when a read timeout would be due, so that once the read timeout starts that one
     // entry serves both. Covered: the read timeout has started and rides on the request timeout's entry.
+    // Separate started: the read timeout has started and takes no further entry.
     private static final int READ_SEPARATE = 0;
     private static final int READ_PENDING = 1;
     private static final int READ_COVERED = 2;
+    private static final int READ_SEPARATE_STARTED = 3;
 
     private volatile int cancelled;
     private volatile int started;
@@ -171,12 +173,12 @@ public class TimeoutsHolder {
                 // entry armed early has it from the constructor.
                 requestDeadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(requestTimeoutValue);
             }
-            if (early) {
+            // The CAS fails when the read timeout has already started, on an entry of its own.
+            if (early && READ_STATE.compareAndSet(this, READ_SEPARATE, READ_PENDING)) {
                 // The read timeout starts once the request is written, and would then take an entry of its own
                 // that the exchange almost always cancels unfired. Arming this one for when a read timeout
                 // would be due instead lets it serve both: every entry costs a shared timer two queue
                 // operations and a slot on its single thread, and an event loop a wakeup.
-                readState = READ_PENDING;
                 armRequestTimeout(requestTimeoutTask, readTimeoutValue, true);
             } else {
                 armRequestTimeout(requestTimeoutTask, untilDeadline, false);
@@ -285,8 +287,15 @@ public class TimeoutsHolder {
         return remoteAddress;
     }
 
+    /**
+     * Starts the read timeout, which only the first call does. An HTTP/1.1 {@code Expect: 100-continue} exchange
+     * gets here with the headers and again with the body, and a second entry would overwrite the first one's task,
+     * leaving an entry nobody can cancel, which could then fail the next attempt of the same future. The entry
+     * already armed measures from the future's last touch, so it serves a later start as well.
+     */
     public void startReadTimeout() {
-        if (readTimeoutValue != -1 && !coverReadTimeout()) {
+        if (readTimeoutValue != -1 && !coverReadTimeout()
+                && READ_STATE.compareAndSet(this, READ_SEPARATE, READ_SEPARATE_STARTED)) {
             startReadTimeout(null);
         }
     }

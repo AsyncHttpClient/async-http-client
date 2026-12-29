@@ -16,17 +16,22 @@
 package org.asynchttpclient;
 
 import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
+import io.netty.util.TimerTask;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.io.IOUtils;
 import org.asynchttpclient.filter.FilterContext;
 import org.asynchttpclient.filter.ResponseFilter;
+import org.asynchttpclient.netty.timeout.ReadTimeoutTimerTask;
 import org.eclipse.jetty.server.Request;
 import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
@@ -44,6 +49,7 @@ import static org.asynchttpclient.test.TestUtils.SIMPLE_TEXT_FILE_STRING;
 import static org.asynchttpclient.test.TestUtils.USER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Test the Expect: 100-Continue.
@@ -122,6 +128,37 @@ public class Expect100ContinueTest extends AbstractBasicTest {
             assertEquals(List.of(100, 503), statuses.subList(0, 2));
             assertEquals(HttpServletResponse.SC_OK, resp.getStatusCode());
             assertEquals(SIMPLE_TEXT_FILE_STRING, resp.getResponseBody());
+        }
+    }
+
+    @Test
+    public void aCompletedExchangeLeavesNoReadTimeoutArmed() throws Exception {
+        List<Timeout> readTimeouts = new CopyOnWriteArrayList<>();
+        HashedWheelTimer timer = new HashedWheelTimer() {
+            @Override
+            public Timeout newTimeout(TimerTask task, long delay, TimeUnit unit) {
+                Timeout timeout = super.newTimeout(task, delay, unit);
+                if (task instanceof ReadTimeoutTimerTask) {
+                    readTimeouts.add(timeout);
+                }
+                return timeout;
+            }
+        };
+        // Without a request timeout the read timeout takes an entry of its own.
+        try (AsyncHttpClient client = asyncHttpClient(config().setNettyTimer(timer).setRequestTimeout(Duration.ofMillis(-1)))) {
+            Response resp = client.preparePut("http://localhost:" + port1 + '/')
+                    .setHeader(EXPECT, HttpHeaderValues.CONTINUE)
+                    .setBody(SIMPLE_TEXT_FILE)
+                    .execute()
+                    .get(TIMEOUT, TimeUnit.SECONDS);
+
+            assertEquals(SIMPLE_TEXT_FILE_STRING, resp.getResponseBody());
+            for (Timeout readTimeout : readTimeouts) {
+                assertTrue(readTimeout.isCancelled(), "a completed exchange should leave no read timeout armed");
+            }
+            assertEquals(1, readTimeouts.size());
+        } finally {
+            timer.stop();
         }
     }
 
