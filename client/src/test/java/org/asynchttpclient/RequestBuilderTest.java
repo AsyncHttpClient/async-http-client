@@ -250,6 +250,18 @@ public class RequestBuilderTest {
     }
 
     @Test
+    public void testUserSetTextPlainContentTypeShouldNotBeModifiedWithSignatureCalculator() {
+        Request request = post("http://localhost/test")
+                .setHeader("Content-Type", "text/plain")
+                .setBody("Hello World")
+                .setSignatureCalculator((toSign, builder) -> builder.addHeader("X-Signature", "computed"))
+                .build();
+
+        assertEquals("computed", request.getHeaders().get("X-Signature"));
+        assertEquals("text/plain", request.getHeaders().get("Content-Type"), "Content-Type should not be modified when user explicitly sets it");
+    }
+
+    @Test
     public void testUserSetTextXmlContentTypeShouldNotBeModified() {
         Request request = post("http://localhost/test")
                 .setHeader("Content-Type", "text/xml")

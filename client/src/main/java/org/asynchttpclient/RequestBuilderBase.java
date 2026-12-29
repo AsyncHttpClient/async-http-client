@@ -738,6 +738,7 @@ public abstract class RequestBuilderBase<T extends RequestBuilderBase<T>> {
         rb.readTimeout = readTimeout;
         rb.rangeOffset = rangeOffset;
         rb.charset = charset;
+        rb.contentTypeLocked = contentTypeLocked;
         rb.channelPoolPartitioning = channelPoolPartitioning;
         rb.nameResolver = nameResolver;
         Request unsignedRequest = rb.build();
