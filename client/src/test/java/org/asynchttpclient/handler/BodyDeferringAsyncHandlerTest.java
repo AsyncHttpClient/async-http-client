@@ -55,7 +55,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -290,21 +289,22 @@ public class BodyDeferringAsyncHandlerTest extends AbstractBasicTest {
     }
 
     @Test
-    public void interruptedOnCompletedDoesNotOverReleaseSemaphoreAndPreservesInterrupt() throws Exception {
+    public void interruptedOnCompletedStillReportsTheFailureAndPreservesInterrupt() throws Exception {
         BodyDeferringAsyncHandler handler = new BodyDeferringAsyncHandler(new ByteArrayOutputStream());
+        handler.onThrowable(new RuntimeException("boom"));
         Semaphore semaphore = getSemaphore(handler);
 
         Thread.currentThread().interrupt();
         boolean interruptPreserved;
-        Response result;
+        IOException ex;
         try {
-            result = handler.onCompleted();
+            ex = assertThrows(IOException.class, handler::onCompleted);
             interruptPreserved = Thread.currentThread().isInterrupted();
         } finally {
             Thread.interrupted();
         }
 
-        assertNull(result);
+        assertEquals("boom", ex.getCause().getMessage());
         assertTrue(interruptPreserved);
         assertEquals(1, semaphore.availablePermits());
     }
@@ -330,11 +330,10 @@ public class BodyDeferringAsyncHandlerTest extends AbstractBasicTest {
         try {
             worker.start();
             assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!semaphore.hasQueuedThreads() && System.nanoTime() < deadline) {
-                Thread.sleep(5);
+            while (!semaphore.hasQueuedThreads()) {
+                assertTrue(worker.isAlive(), "getResponse() returned before it was interrupted");
+                Thread.yield();
             }
-            assertTrue(semaphore.hasQueuedThreads());
 
             worker.interrupt();
             worker.join(5000);
