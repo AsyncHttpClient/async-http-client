@@ -157,7 +157,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aReadTimeoutIsDeliveredFromTheSharedEntry() {
-        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
+        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
         holder.startReadTimeout();
 
         fire(0, READ_TIMEOUT_MS);
@@ -207,7 +207,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aRequestDeadlineAheadOfTheReadTimeoutTakesTheEntryAlone() {
-        TimeoutsHolder holder = installedHolder(READ_TIMEOUT_MS / 2);
+        TimeoutsHolder holder = startedHolder(READ_TIMEOUT_MS / 2);
         holder.startReadTimeout();
 
         assertEquals(1, armed.size());
@@ -321,7 +321,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aRequestTimeoutOfAReplacedHolderLeavesTheNextAttemptAlone() {
-        installedHolder(READ_TIMEOUT_MS / 2);
+        startedHolder(READ_TIMEOUT_MS / 2);
         onNextExpiry = this::installNextHolder;
 
         fire(0, READ_TIMEOUT_MS / 2);
@@ -336,7 +336,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aRequestTimeoutFromTheSharedEntryOfAReplacedHolderLeavesTheNextAttemptAlone() {
-        installedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
+        startedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
         onNextExpiry = this::installNextHolder;
 
         fire(0, REQUEST_TIMEOUT_MS);
@@ -346,7 +346,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aReadTimeoutFromTheSharedEntryOfAReplacedHolderLeavesTheNextAttemptAlone() {
-        installedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
+        startedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
         onNextExpiry = this::installNextHolder;
 
         fire(0, READ_TIMEOUT_MS);
@@ -356,7 +356,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aReadTimeoutFromAnEntryOfItsOwnOfAReplacedHolderLeavesTheNextAttemptAlone() {
-        TimeoutsHolder holder = installedHolder(-1);
+        TimeoutsHolder holder = startedHolder(-1);
         holder.startReadTimeout();
         assertInstanceOf(ReadTimeoutTimerTask.class, armed.get(0).task);
         onNextExpiry = this::installNextHolder;
@@ -385,7 +385,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aTimeoutOfAHolderTheFutureNoLongerHoldsAbortsNothing() {
-        installedHolder(READ_TIMEOUT_MS / 2);
+        startedHolder(READ_TIMEOUT_MS / 2);
         // Completion takes the holder off the future before it cancels it, and only then finishes the future.
         onNextExpiry = this::detachTimeoutsHolder;
 
@@ -396,7 +396,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void bothTimeoutsFiringTogetherFailTheExchangeOnce() {
-        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
+        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
         // The read timeout has not started, so it gets an entry of its own.
         fire(0, READ_TIMEOUT_MS);
         holder.startReadTimeout();
@@ -410,7 +410,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void anEarlyEntryThatFiresPastTheRequestDeadlineDeliversTheRequestTimeout() {
-        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
+        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
         holder.startReadTimeout();
 
         // A timer runs an entry on the first tick at or after it is due, which can be past a deadline that
@@ -652,7 +652,9 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aCompletedExchangeArmsNothingMore() {
-        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
+        // Not installed on the future, whose completion would cancel it.
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, false, false, null, 0);
+        holder.start();
         holder.startReadTimeout();
         future.done();
 
@@ -664,12 +666,6 @@ public class RequestTimeoutTimerTaskTest {
     }
 
     private TimeoutsHolder startedHolder(long requestTimeoutMs) {
-        TimeoutsHolder holder = holder(requestTimeoutMs, false, false, null, 0);
-        holder.start();
-        return holder;
-    }
-
-    private TimeoutsHolder installedHolder(long requestTimeoutMs) {
         TimeoutsHolder holder = holder(requestTimeoutMs, false, false, null, 0);
         future.setTimeoutsHolder(holder);
         return holder;
