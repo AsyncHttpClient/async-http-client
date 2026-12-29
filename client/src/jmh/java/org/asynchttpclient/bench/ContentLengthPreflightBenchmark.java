@@ -15,9 +15,14 @@
  */
 package org.asynchttpclient.bench;
 
+import org.asynchttpclient.AsyncHttpClientConfig;
+import org.asynchttpclient.DefaultAsyncHttpClientConfig;
+import org.asynchttpclient.Realm;
 import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
+import org.asynchttpclient.netty.request.NettyRequest;
 import org.asynchttpclient.netty.request.NettyRequestFactory;
+import org.asynchttpclient.proxy.ProxyServer;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Level;
@@ -30,6 +35,8 @@ import org.openjdk.jmh.annotations.State;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.charset.Charset;
 import java.util.concurrent.TimeUnit;
@@ -40,8 +47,8 @@ import static org.asynchttpclient.util.HttpUtils.urlEncodeFormParams;
 
 /**
  * The check NettyRequestSender runs on a caller's {@code Content-Length} header before it takes a pooled connection,
- * for a String or form body. The body itself is built again for the request, so any encoding done by the check is
- * done twice per attempt. Run the same benchmark before and after a change to the check.
+ * for a String or form body, alone and followed by the build of the request, as NettyRequestSender does for one
+ * attempt. Run the same benchmark before and after a change to the check.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
@@ -49,16 +56,33 @@ import static org.asynchttpclient.util.HttpUtils.urlEncodeFormParams;
 public class ContentLengthPreflightBenchmark {
 
     private static final MethodHandle CHECK_CONTENT_LENGTH;
+    private static final MethodHandle NEW_NETTY_REQUEST;
 
     static {
         try {
-            Method method = NettyRequestFactory.class.getDeclaredMethod("checkContentLength", Request.class);
-            method.setAccessible(true);
-            CHECK_CONTENT_LENGTH = MethodHandles.lookup().unreflect(method);
+            // Typed alike on a revision whose check returns nothing (null) and has no overload taking its bytes
+            // (dropped), so the same benchmark runs before and after.
+            Method check = NettyRequestFactory.class.getDeclaredMethod("checkContentLength", Request.class);
+            check.setAccessible(true);
+            CHECK_CONTENT_LENGTH = MethodHandles.lookup().unreflect(check)
+                    .asType(MethodType.methodType(byte[].class, Request.class));
+            MethodHandle build;
+            try {
+                Method method = NettyRequestFactory.class.getDeclaredMethod("newNettyRequest", Request.class, boolean.class,
+                        ProxyServer.class, Realm.class, Realm.class, byte[].class);
+                method.setAccessible(true);
+                build = MethodHandles.lookup().unreflect(method);
+            } catch (NoSuchMethodException e) {
+                Method method = NettyRequestFactory.class.getDeclaredMethod("newNettyRequest", Request.class, boolean.class,
+                        ProxyServer.class, Realm.class, Realm.class);
+                build = MethodHandles.dropArguments(MethodHandles.lookup().unreflect(method), 6, byte[].class);
+            }
+            NEW_NETTY_REQUEST = build;
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
     }
+
 
     @Param({"string", "form"})
     public String body;
@@ -74,9 +98,14 @@ public class ContentLengthPreflightBenchmark {
     public String text;
 
     private Request request;
+    private NettyRequestFactory factory;
 
     @Setup(Level.Trial)
-    public void setup() {
+    public void setup() throws ReflectiveOperationException {
+        Constructor<NettyRequestFactory> constructor = NettyRequestFactory.class.getDeclaredConstructor(AsyncHttpClientConfig.class);
+        constructor.setAccessible(true);
+        factory = constructor.newInstance(new DefaultAsyncHttpClientConfig.Builder().build());
+
         String unit = "ascii".equals(text) ? "{\"id\":12345,\"name\":\"value\"} " : "\u043f\u0440\u0438\u0432\u0435\u0442 ";
         StringBuilder sb = new StringBuilder(length + unit.length());
         while (sb.length() < length) {
@@ -100,6 +129,14 @@ public class ContentLengthPreflightBenchmark {
 
     @Benchmark
     public void checkContentLength() throws Throwable {
-        CHECK_CONTENT_LENGTH.invokeExact(request);
+        byte[] unused = (byte[]) CHECK_CONTENT_LENGTH.invokeExact(request);
+    }
+
+    @Benchmark
+    public void checkContentLengthAndBuild() throws Throwable {
+        byte[] stringBytes = (byte[]) CHECK_CONTENT_LENGTH.invokeExact(request);
+        NettyRequest built = (NettyRequest) NEW_NETTY_REQUEST.invokeExact(factory, request, false, (ProxyServer) null,
+                (Realm) null, (Realm) null, stringBytes);
+        built.release();
     }
 }

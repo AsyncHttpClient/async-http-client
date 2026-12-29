@@ -260,7 +260,7 @@ public final class NettyRequestFactory {
         userAgent = configuredUserAgent != null ? new AsciiString(configuredUserAgent) : null;
     }
 
-    private NettyBody body(Request request) {
+    private NettyBody body(Request request, @Nullable byte[] stringBytes) {
         NettyBody nettyBody = null;
         Charset bodyCharset = request.getCharset();
 
@@ -269,7 +269,7 @@ public final class NettyRequestFactory {
         } else if (request.getCompositeByteData() != null) {
             nettyBody = new NettyCompositeByteArrayBody(request.getCompositeByteData());
         } else if (request.getStringData() != null) {
-            nettyBody = new NettyByteArrayBody(request.getStringData().getBytes(bodyCharset));
+            nettyBody = new NettyByteArrayBody(stringBytes != null ? stringBytes : request.getStringData().getBytes(bodyCharset));
         } else if (request.getByteBufferData() != null) {
             nettyBody = new NettyByteBufferBody(request.getByteBufferData());
         } else if (request.getByteBufData() != null) {
@@ -301,10 +301,12 @@ public final class NettyRequestFactory {
     // before it takes a pooled connection: a request that fails to build after that would leave the connection out of
     // the pool. The order is body()'s. The length of a multipart body depends on its boundary, which AHC may only pick
     // when it builds the body, and a BodyGenerator's on the body it creates, so newNettyRequest checks those.
-    static void checkContentLength(Request request) {
+    // Returns the encoded String body when that is the body sent, for newNettyRequest to send rather than encode again.
+    static @Nullable byte[] checkContentLength(Request request) {
         if (HttpMethod.CONNECT.name().equals(request.getMethod()) || !request.getHeaders().contains(CONTENT_LENGTH)) {
-            return;
+            return null;
         }
+        byte[] stringBytes = null;
         long length;
         if (request.getByteData() != null) {
             length = request.getByteData().length;
@@ -314,14 +316,15 @@ public final class NettyRequestFactory {
                 length += bytes.length;
             }
         } else if (request.getStringData() != null) {
-            length = request.getStringData().getBytes(request.getCharset()).length;
+            stringBytes = request.getStringData().getBytes(request.getCharset());
+            length = stringBytes.length;
         } else if (request.getByteBufferData() != null) {
             length = request.getByteBufferData().remaining();
         } else if (request.getByteBufData() != null) {
             length = request.getByteBufData().readableBytes();
         } else if (request.getStreamData() != null) {
             streamContentLength(request, -1);
-            return;
+            return null;
         } else if (isNonEmpty(request.getFormParams())) {
             length = formBodyLength(request.getFormParams(), request.getCharset());
         } else if (isNonEmpty(request.getBodyParts())) {
@@ -333,13 +336,14 @@ public final class NettyRequestFactory {
             length = fileLength(fileBodyGenerator.getFile(), fileBodyGenerator.getRegionLength());
         } else if (request.getBodyGenerator() instanceof InputStreamBodyGenerator) {
             streamContentLength(request, ((InputStreamBodyGenerator) request.getBodyGenerator()).getContentLength());
-            return;
+            return null;
         } else if (request.getBodyGenerator() != null) {
             length = UNKNOWN_LENGTH;
         } else {
             length = 0;
         }
         checkContentLength(request, length);
+        return stringBytes;
     }
 
     // The length of urlEncodeFormParams(params, charset), counted without encoding for UTF-8. It follows
@@ -468,6 +472,12 @@ public final class NettyRequestFactory {
     }
 
     public NettyRequest newNettyRequest(Request request, boolean performConnectRequest, ProxyServer proxyServer, Realm realm, Realm proxyRealm) {
+        return newNettyRequest(request, performConnectRequest, proxyServer, realm, proxyRealm, null);
+    }
+
+    // stringBytes: what checkContentLength returned for this request, or null.
+    NettyRequest newNettyRequest(Request request, boolean performConnectRequest, ProxyServer proxyServer, Realm realm, Realm proxyRealm,
+                                 @Nullable byte[] stringBytes) {
         Uri uri = request.getUri();
         HttpMethod method = performConnectRequest ? HttpMethod.CONNECT : HttpMethod.valueOf(request.getMethod());
         boolean connect = method == HttpMethod.CONNECT;
@@ -475,7 +485,7 @@ public final class NettyRequestFactory {
         HttpVersion httpVersion = HttpVersion.HTTP_1_1;
         String requestUri = requestUri(uri, proxyServer, connect);
 
-        NettyBody body = connect ? null : body(request);
+        NettyBody body = connect ? null : body(request, stringBytes);
         if (!connect) {
             try {
                 checkContentLength(request, body != null ? body.getContentLength() : 0);
