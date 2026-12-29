@@ -29,10 +29,9 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Measures allocations of {@link Uri#create(String)} (the current production
- * parser) on a few representative URLs. The parser allocates a transient
- * {@code UriParser} object per call plus the resulting {@code Uri}; this bench
- * pins down the per-call byte cost so a proposal can quantify removing the
- * scratch object / scheme lower-casing substring churn.
+ * parser) on a few representative URLs. The {@code UriParser} is reused per
+ * thread, so the per-call bytes are the resulting {@code Uri}, its component
+ * strings and any scratch strings the parser builds along the way.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
@@ -42,7 +41,10 @@ public class UriParseBenchmark {
     @Param({
             "http://www.example.com/path/to/resource?a=1&b=2",
             "https://user:pass@host.example.com:8443/a/b/c",
-            "http://localhost/"
+            "http://localhost/",
+            "http://localhost:8080/path?q=1",
+            "https://example.com/a/b",
+            "http://[::1]:8080/path"
     })
     public String url;
 

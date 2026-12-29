@@ -96,27 +96,52 @@ final class UriParser {
         return Character.isLetterOrDigit(c) && c != '.' && c != '+' && c != '-';
     }
 
-    private static boolean isValidProtocolChars(String protocol) {
-        for (int i = 1; i < protocol.length(); i++) {
-            if (!isValidProtocolChar(protocol.charAt(i))) {
+    private boolean isValidProtocolChars(int from, int to) {
+        for (int i = from + 1; i < to; i++) {
+            if (!isValidProtocolChar(originalUrl.charAt(i))) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean isValidProtocol(String protocol) {
-        return protocol.length() > 0 && Character.isLetter(protocol.charAt(0)) && isValidProtocolChars(protocol);
+    private boolean isValidProtocol(int from, int to) {
+        return to > from && Character.isLetter(originalUrl.charAt(from)) && isValidProtocolChars(from, to);
+    }
+
+    // ASCII-only case folding: regionMatches(true, ...) would also fold e.g. U+017F to 's'.
+    private boolean schemeMatches(int from, int to, String lowerCaseScheme) {
+        if (to - from != lowerCaseScheme.length()) {
+            return false;
+        }
+        for (int i = from; i < to; i++) {
+            if ((originalUrl.charAt(i) | 0x20) != lowerCaseScheme.charAt(i - from)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private String lowerCaseScheme(int from, int to) {
+        if (schemeMatches(from, to, Uri.HTTP)) {
+            return Uri.HTTP;
+        } else if (schemeMatches(from, to, Uri.HTTPS)) {
+            return Uri.HTTPS;
+        } else if (schemeMatches(from, to, Uri.WS)) {
+            return Uri.WS;
+        } else if (schemeMatches(from, to, Uri.WSS)) {
+            return Uri.WSS;
+        }
+        // Locale.ROOT, as Uri normalises it; the default locale disagrees under Turkish.
+        return originalUrl.substring(from, to).toLowerCase(Locale.ROOT);
     }
 
     private void computeInitialScheme() {
         for (int i = currentIndex; i < end; i++) {
             char c = originalUrl.charAt(i);
             if (c == ':') {
-                String s = originalUrl.substring(currentIndex, i);
-                if (isValidProtocol(s)) {
-                    // Locale.ROOT, as Uri normalises it; the default locale disagrees under Turkish.
-                    scheme = s.toLowerCase(Locale.ROOT);
+                if (isValidProtocol(currentIndex, i)) {
+                    scheme = lowerCaseScheme(currentIndex, i);
                     currentIndex = i + 1;
                 }
                 break;
@@ -238,7 +263,7 @@ final class UriParser {
                     // see RFC2396: port can be null
                     int portPosition = positionAfterClosingSquareBrace + 1;
                     if (nonNullHost.length() > portPosition) {
-                        port = Integer.parseInt(nonNullHost.substring(portPosition));
+                        port = parsePort(nonNullHost, portPosition);
                     }
                 } else {
                     throw new IllegalArgumentException("Invalid authority field: " + authority);
@@ -252,6 +277,15 @@ final class UriParser {
         }
     }
 
+    private static int parsePort(String nonNullHost, int portPosition) {
+        try {
+            return Integer.parseInt(nonNullHost, portPosition, nonNullHost.length(), 10);
+        } catch (NumberFormatException e) {
+            // Same syntax, so this throws too, with the "For input string" message callers always saw.
+            return Integer.parseInt(nonNullHost.substring(portPosition));
+        }
+    }
+
     private void computeRegularHostPort(String nonNullHost) {
         int colonPosition = nonNullHost.indexOf(':');
         port = -1;
@@ -259,7 +293,7 @@ final class UriParser {
             // see RFC2396: port can be null
             int portPosition = colonPosition + 1;
             if (nonNullHost.length() > portPosition) {
-                port = Integer.parseInt(nonNullHost.substring(portPosition));
+                port = parsePort(nonNullHost, portPosition);
             }
             host = nonNullHost.substring(0, colonPosition);
         }
