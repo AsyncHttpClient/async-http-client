@@ -20,6 +20,7 @@ import org.asynchttpclient.test.TestUtils.AsyncCompletionHandlerAdapter;
 import org.asynchttpclient.testserver.HttpServer;
 import org.asynchttpclient.testserver.HttpTest;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -72,8 +74,11 @@ public class CustomRemoteAddressTest extends HttpTest {
      */
     @Test
     public void explicitAddressIsNotIgnoredOnPoolReuse() throws Throwable {
+        // macOS configures only 127.0.0.1 on the loopback interface by default, so binding
+        // 127.0.0.2 fails there with BindException; skip where the second loopback address
+        // is not available (Linux and Windows treat the whole 127/8 block as loopback).
         try (ServerSocket first = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
-             ServerSocket second = new ServerSocket(first.getLocalPort(), 50, InetAddress.getByName("127.0.0.2"))) {
+             ServerSocket second = bindSecondLoopback(first.getLocalPort())) {
             serveBody(first, "first");
             serveBody(second, "second");
             String url = "http://localhost:" + first.getLocalPort() + "/";
@@ -86,6 +91,15 @@ public class CustomRemoteAddressTest extends HttpTest {
                 Response r3 = client.executeRequest(get(url).setAddress(InetAddress.getByName("127.0.0.1"))).get(TIMEOUT, SECONDS);
                 assertEquals("first", r3.getResponseBody());
             });
+        }
+    }
+
+    private static ServerSocket bindSecondLoopback(int port) throws IOException {
+        try {
+            return new ServerSocket(port, 50, InetAddress.getByName("127.0.0.2"));
+        } catch (BindException e) {
+            Assumptions.abort("127.0.0.2 is not a local address on this platform: " + e.getMessage());
+            throw e; // unreachable, abort() always throws
         }
     }
 
