@@ -23,6 +23,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.asynchttpclient.Dsl.get;
 import static org.asynchttpclient.test.TestUtils.TIMEOUT;
@@ -53,5 +63,57 @@ public class CustomRemoteAddressTest extends HttpTest {
                     Response response = client.executeRequest(request, new AsyncCompletionHandlerAdapter()).get(TIMEOUT, SECONDS);
                     assertEquals(response.getStatusCode(), 200);
                 }));
+    }
+
+    /**
+     * A pooled connection must not be handed to a request that pinned a different explicit
+     * address: the partition key used to describe only the host, so the second request below
+     * was served by the first address's server even though it pinned the second.
+     */
+    @Test
+    public void explicitAddressIsNotIgnoredOnPoolReuse() throws Throwable {
+        try (ServerSocket first = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+             ServerSocket second = new ServerSocket(first.getLocalPort(), 50, InetAddress.getByName("127.0.0.2"))) {
+            serveBody(first, "first");
+            serveBody(second, "second");
+            String url = "http://localhost:" + first.getLocalPort() + "/";
+            withClient().run(client -> {
+                Response r1 = client.executeRequest(get(url).setAddress(InetAddress.getByName("127.0.0.1"))).get(TIMEOUT, SECONDS);
+                assertEquals("first", r1.getResponseBody());
+                Response r2 = client.executeRequest(get(url).setAddress(InetAddress.getByName("127.0.0.2"))).get(TIMEOUT, SECONDS);
+                assertEquals("second", r2.getResponseBody());
+                // The same pinned address still reuses its own pooled connection.
+                Response r3 = client.executeRequest(get(url).setAddress(InetAddress.getByName("127.0.0.1"))).get(TIMEOUT, SECONDS);
+                assertEquals("first", r3.getResponseBody());
+            });
+        }
+    }
+
+    private static void serveBody(ServerSocket serverSocket, String body) {
+        Thread thread = new Thread(() -> {
+            while (!serverSocket.isClosed()) {
+                try (Socket socket = serverSocket.accept()) {
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                    OutputStream out = socket.getOutputStream();
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.isEmpty()) {
+                            byte[] bytes = body.getBytes(StandardCharsets.US_ASCII);
+                            out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + bytes.length + "\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                            out.write(bytes);
+                            out.flush();
+                        }
+                    }
+                } catch (IOException e) {
+                    if (!serverSocket.isClosed()) {
+                        throw new UncheckedIOException(e);
+                    }
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
     }
 }

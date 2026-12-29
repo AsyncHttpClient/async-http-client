@@ -72,6 +72,7 @@ import org.asynchttpclient.netty.channel.Channels;
 import org.asynchttpclient.netty.channel.ConnectionSemaphore;
 import org.asynchttpclient.netty.channel.Http2ConnectionState;
 import org.asynchttpclient.netty.channel.DefaultConnectionSemaphoreFactory;
+import org.asynchttpclient.netty.channel.ExplicitAddressPartitionKey;
 import org.asynchttpclient.netty.channel.FailedIpCooldownHolder;
 import org.asynchttpclient.netty.channel.LeastConnectionsAddressSelector;
 import org.asynchttpclient.netty.channel.NettyChannelConnector;
@@ -1582,8 +1583,7 @@ public final class NettyRequestSender {
         // future.basePartitionKey() so a filter replay that rewrites the host still polls the correct key
         // (the future's targetRequest is only kept in sync on the redirect path).
         Object override = future.getPartitionKeyOverride();
-        Object h2Key = override != null ? override
-                : request.getChannelPoolPartitioning().getPartitionKey(request.getUri(), request.getVirtualHost(), proxy);
+        Object h2Key = override != null ? override : partitionKeyFor(request, proxy);
         Channel h2Channel = pollHttp2(h2Key);
         if (h2Channel != null) {
             return buildForHttp2Connection(request, proxy, future, asyncHandler)
@@ -1688,8 +1688,7 @@ public final class NettyRequestSender {
             // A connection may have registered between the caller's poll (in reuseOrDeferHttp2Connection) and
             // addHttp2ConnectionWaiter above — a lost wakeup. Re-poll now that the waiter is registered, using
             // the same live-request key the caller resolved.
-            Object h2Key = override != null ? override
-                    : request.getChannelPoolPartitioning().getPartitionKey(request.getUri(), request.getVirtualHost(), proxy);
+            Object h2Key = override != null ? override : partitionKeyFor(request, proxy);
             Channel raced = pollHttp2(h2Key);
             if (raced != null) {
                 accept(raced);
@@ -1801,6 +1800,18 @@ public final class NettyRequestSender {
         return realm != null ? realm : config.getRealm();
     }
 
+    /**
+     * The partition key a live request polls with: the configured per-host key, scoped by the
+     * explicit address the request pins, if any, so it can only reuse a connection opened to
+     * that address. Must agree with the key the future offers its channel back under
+     * ({@link NettyResponseFuture#basePartitionKey()}).
+     */
+    private static Object partitionKeyFor(Request request, @Nullable ProxyServer proxy) {
+        return ExplicitAddressPartitionKey.scope(
+                request.getChannelPoolPartitioning().getPartitionKey(request.getUri(), request.getVirtualHost(), proxy),
+                request.getAddress());
+    }
+
     private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request, ProxyServer proxy, AsyncHandler<?> asyncHandler) {
         try {
             asyncHandler.onConnectionPoolAttempt();
@@ -1809,7 +1820,6 @@ public final class NettyRequestSender {
         }
 
         Uri uri = request.getUri();
-        String virtualHost = request.getVirtualHost();
 
         // SLF4J has no three-argument overload, so every debug statement below binds to
         // debug(String, Object...) and allocates its varargs array at the call site whatever the level. This
@@ -1853,7 +1863,7 @@ public final class NettyRequestSender {
         // Derive it from the live request rather than future.basePartitionKey(): on the filter-replay path
         // (replayRequest) the future's targetRequest is not updated to the replayed request, so its memoized
         // base key can lag a host-rewriting replay. Reading the current request's URI/virtualHost stays correct.
-        Object partitionKey = request.getChannelPoolPartitioning().getPartitionKey(uri, virtualHost, proxy);
+        Object partitionKey = partitionKeyFor(request, proxy);
         if (!uri.isWebSocket() && http2Shareable) {
             Channel h2Channel = channelManager.pollHttp2Connection(partitionKey);
             if (h2Channel != null) {

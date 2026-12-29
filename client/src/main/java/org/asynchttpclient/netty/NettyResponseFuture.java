@@ -25,6 +25,7 @@ import org.asynchttpclient.channel.ChannelPoolPartitioning;
 import org.asynchttpclient.netty.channel.ChannelState;
 import org.asynchttpclient.netty.channel.Channels;
 import org.asynchttpclient.netty.channel.ConnectionSemaphore;
+import org.asynchttpclient.netty.channel.ExplicitAddressPartitionKey;
 import org.asynchttpclient.netty.channel.RoundRobinPartitionKey;
 import org.asynchttpclient.netty.request.NettyRequest;
 import org.asynchttpclient.netty.timeout.TimeoutsHolder;
@@ -737,8 +738,10 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
     // construct a future with no request/partitioning and never consult the key; production always has both.
     private Object computeBasePartitionKey() {
         return targetRequest != null && connectionPoolPartitioning != null
-                ? connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(), targetRequest.getVirtualHost(),
-                        proxyServer)
+                ? ExplicitAddressPartitionKey.scope(
+                        connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(), targetRequest.getVirtualHost(),
+                                proxyServer),
+                        targetRequest.getAddress())
                 : null;
     }
 
@@ -819,8 +822,12 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
         }
 
         // Semaphore is keyed per host (base key), not the round-robin per-IP override: the permit is
-        // taken before the target IP is known and the connector may fail over to another IP.
+        // taken before the target IP is known and the connector may fail over to another IP. An
+        // explicit address scopes only connection reuse, so unwrap it here as well.
         Object partitionKey = basePartitionKey();
+        if (partitionKey instanceof ExplicitAddressPartitionKey) {
+            partitionKey = ((ExplicitAddressPartitionKey) partitionKey).getBaseKey();
+        }
         connectionSemaphore.acquireChannelLock(partitionKey, nonBlocking);
         Object prevKey = PARTITION_KEY_LOCK_FIELD.getAndSet(this, partitionKey);
         if (prevKey != null) {
