@@ -79,8 +79,6 @@ public class ReadTimeoutTimerTask extends TimeoutTimerTask implements Runnable {
             String message = sb.append(" after ").append(readTimeout).append(" ms").toString();
             long durationSinceLastTouch = now - nettyResponseFuture.getLastTouch();
             expire(message, durationSinceLastTouch);
-            // cancel request timeout sibling
-            timeoutsHolder.cancel();
 
         } else {
             done.set(false);

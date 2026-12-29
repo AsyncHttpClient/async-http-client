@@ -58,7 +58,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -98,6 +100,9 @@ public class RequestTimeoutTimerTaskTest {
     private NettyResponseFuture<?> future;
     private NettyRequestSender requestSender;
     private AsyncHttpClientConfig config;
+    // Runs once, when an entry that found its timeout due looks up the address to report.
+    private @Nullable Runnable onNextExpiry;
+    private int failuresNotified;
 
     @BeforeEach
     void setUp() {
@@ -152,7 +157,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aReadTimeoutIsDeliveredFromTheSharedEntry() {
-        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
+        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
         holder.startReadTimeout();
 
         fire(0, READ_TIMEOUT_MS);
@@ -202,7 +207,7 @@ public class RequestTimeoutTimerTaskTest {
 
     @Test
     public void aRequestDeadlineAheadOfTheReadTimeoutTakesTheEntryAlone() {
-        TimeoutsHolder holder = startedHolder(READ_TIMEOUT_MS / 2);
+        TimeoutsHolder holder = installedHolder(READ_TIMEOUT_MS / 2);
         holder.startReadTimeout();
 
         assertEquals(1, armed.size());
@@ -216,7 +221,7 @@ public class RequestTimeoutTimerTaskTest {
     public void anAbsoluteDeadlineWithLessLeftThanTheReadTimeoutTakesTheEntryAlone() {
         // An earlier hop already spent most of the exchange's budget.
         TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, true, false, null, REQUEST_TIMEOUT_MS - READ_TIMEOUT_MS / 2);
-        holder.start();
+        future.setTimeoutsHolder(holder);
         holder.startReadTimeout();
 
         assertEquals(1, armed.size(), "the read timeout cannot be due before what is left of the request timeout");
@@ -315,8 +320,97 @@ public class RequestTimeoutTimerTaskTest {
     }
 
     @Test
+    public void aRequestTimeoutOfAReplacedHolderLeavesTheNextAttemptAlone() {
+        installedHolder(READ_TIMEOUT_MS / 2);
+        onNextExpiry = this::installNextHolder;
+
+        fire(0, READ_TIMEOUT_MS / 2);
+
+        assertFalse(future.isDone(), "the next attempt should not be failed on the deadline of the one it replaced");
+        assertEquals(2, armed.size());
+
+        fire(1, READ_TIMEOUT_MS);
+        assertTimedOut("Request timeout");
+        assertEquals(1, failuresNotified);
+    }
+
+    @Test
+    public void aRequestTimeoutFromTheSharedEntryOfAReplacedHolderLeavesTheNextAttemptAlone() {
+        installedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
+        onNextExpiry = this::installNextHolder;
+
+        fire(0, REQUEST_TIMEOUT_MS);
+
+        assertFalse(future.isDone(), "the next attempt should not be failed on the deadline of the one it replaced");
+    }
+
+    @Test
+    public void aReadTimeoutFromTheSharedEntryOfAReplacedHolderLeavesTheNextAttemptAlone() {
+        installedHolder(REQUEST_TIMEOUT_MS).startReadTimeout();
+        onNextExpiry = this::installNextHolder;
+
+        fire(0, READ_TIMEOUT_MS);
+
+        assertFalse(future.isDone(), "the next attempt should not be failed on the read window of the one it replaced");
+    }
+
+    @Test
+    public void aReadTimeoutFromAnEntryOfItsOwnOfAReplacedHolderLeavesTheNextAttemptAlone() {
+        TimeoutsHolder holder = installedHolder(-1);
+        holder.startReadTimeout();
+        assertInstanceOf(ReadTimeoutTimerTask.class, armed.get(0).task);
+        onNextExpiry = this::installNextHolder;
+
+        fire(0, READ_TIMEOUT_MS);
+
+        assertFalse(future.isDone(), "the next attempt should not be failed on the read window of the one it replaced");
+    }
+
+    @Test
+    public void anAbsoluteDeadlinePassingAsTheHolderIsReplacedIsDeliveredByTheNextOne() {
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, true, false, null, 0);
+        future.setTimeoutsHolder(holder);
+        onNextExpiry = this::installNextHolder;
+
+        fire(0, REQUEST_TIMEOUT_MS);
+
+        assertFalse(future.isDone(), "the next attempt's holder carries the same deadline");
+        assertEquals(2, armed.size());
+        assertEquals(0, armed.get(1).delay);
+
+        fire(1, REQUEST_TIMEOUT_MS);
+        assertTimedOut("Request timeout");
+        assertEquals(1, failuresNotified);
+    }
+
+    @Test
+    public void aTimeoutOfAHolderTheFutureNoLongerHoldsAbortsNothing() {
+        installedHolder(READ_TIMEOUT_MS / 2);
+        // Completion takes the holder off the future before it cancels it, and only then finishes the future.
+        onNextExpiry = this::detachTimeoutsHolder;
+
+        fire(0, READ_TIMEOUT_MS / 2);
+
+        assertFalse(future.isDone(), "a holder the future no longer holds should leave the exchange alone");
+    }
+
+    @Test
+    public void bothTimeoutsFiringTogetherFailTheExchangeOnce() {
+        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
+        // The read timeout has not started, so it gets an entry of its own.
+        fire(0, READ_TIMEOUT_MS);
+        holder.startReadTimeout();
+        onNextExpiry = () -> fire(1, REQUEST_TIMEOUT_MS);
+
+        fire(2, REQUEST_TIMEOUT_MS);
+
+        assertTimedOut("Request timeout");
+        assertEquals(1, failuresNotified);
+    }
+
+    @Test
     public void anEarlyEntryThatFiresPastTheRequestDeadlineDeliversTheRequestTimeout() {
-        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
+        TimeoutsHolder holder = installedHolder(REQUEST_TIMEOUT_MS);
         holder.startReadTimeout();
 
         // A timer runs an entry on the first tick at or after it is due, which can be past a deadline that
@@ -575,6 +669,18 @@ public class RequestTimeoutTimerTaskTest {
         return holder;
     }
 
+    private TimeoutsHolder installedHolder(long requestTimeoutMs) {
+        TimeoutsHolder holder = holder(requestTimeoutMs, false, false, null, 0);
+        future.setTimeoutsHolder(holder);
+        return holder;
+    }
+
+    // As a redirect, a retry or an auth replay does.
+    private void installNextHolder() {
+        future.setTimeoutsHolder(new TimeoutsHolder(timer, null, future, requestSender, config, null,
+                this::millis, this::nanos));
+    }
+
     /**
      * @param spentMillis how long the exchange ran before this attempt, which only an absolute deadline counts
      */
@@ -585,11 +691,24 @@ public class RequestTimeoutTimerTaskTest {
         channelManager = new ChannelManager(config, senderTimer);
         requestSender = new NettyRequestSender(config, channelManager, senderTimer, mock(AsyncHttpClientState.class));
 
-        Request request = new RequestBuilder().setUrl("http://example.com:12345").build();
+        Request request = spy(new RequestBuilder().setUrl("http://example.com:12345").build());
+        doAnswer(invocation -> {
+            Runnable hook = onNextExpiry;
+            onNextExpiry = null;
+            if (hook != null) {
+                hook.run();
+            }
+            return invocation.callRealMethod();
+        }).when(request).getUri();
         future = new NettyResponseFuture<>(request, new AsyncCompletionHandler<Object>() {
             @Override
             public Object onCompleted(Response response) {
                 return null;
+            }
+
+            @Override
+            public void onThrowable(Throwable t) {
+                failuresNotified++;
             }
         }, null, 0, ChannelPoolPartitioning.PerHostChannelPoolPartitioning.INSTANCE, null, null);
         future.setUseAbsoluteRequestDeadline(absoluteDeadline);
