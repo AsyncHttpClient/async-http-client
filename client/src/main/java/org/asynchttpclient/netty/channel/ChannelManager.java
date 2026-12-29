@@ -33,6 +33,9 @@ import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.ChannelGroupFuture;
 import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpDecoderConfig;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpHeadersFactory;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.websocketx.WebSocket08FrameDecoder;
 import io.netty.handler.codec.http.websocketx.WebSocket08FrameEncoder;
@@ -872,13 +875,37 @@ public class ChannelManager {
     }
 
     private HttpClientCodec newHttpClientCodec() {
-        return new HttpClientCodec(//
-                config.getHttpClientCodecMaxInitialLineLength(),
-                config.getHttpClientCodecMaxHeaderSize(),
-                config.getHttpClientCodecMaxChunkSize(),
-                false,
-                config.isValidateResponseHeaders(),
-                config.getHttpClientCodecInitialBufferSize());
+        HttpDecoderConfig decoderConfig = new HttpDecoderConfig()
+                .setMaxInitialLineLength(config.getHttpClientCodecMaxInitialLineLength())
+                .setMaxHeaderSize(config.getHttpClientCodecMaxHeaderSize())
+                .setMaxChunkSize(config.getHttpClientCodecMaxChunkSize())
+                .setValidateHeaders(config.isValidateResponseHeaders())
+                .setInitialBufferSize(config.getHttpClientCodecInitialBufferSize());
+        decoderConfig.setTrailersFactory(new SmallTrailersFactory(decoderConfig.getTrailersFactory()));
+        return new HttpClientCodec(decoderConfig, HttpClientCodec.DEFAULT_PARSE_HTTP_AFTER_CONNECT_REQUEST, false);
+    }
+
+    /**
+     * The decoder gives every fixed-length response a trailers table from this factory, though responses almost never
+     * carry trailers. The smallest table of the same factory keeps its validation and stays mutable.
+     */
+    private static final class SmallTrailersFactory implements HttpHeadersFactory {
+
+        private final HttpHeadersFactory delegate;
+
+        SmallTrailersFactory(HttpHeadersFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public HttpHeaders newHeaders() {
+            return delegate.newEmptyHeaders();
+        }
+
+        @Override
+        public HttpHeaders newEmptyHeaders() {
+            return delegate.newEmptyHeaders();
+        }
     }
 
     private SslHandler createSslHandler(String peerHost, int peerPort, boolean http2Allowed) {
