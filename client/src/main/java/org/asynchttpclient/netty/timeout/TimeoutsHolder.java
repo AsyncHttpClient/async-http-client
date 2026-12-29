@@ -76,7 +76,9 @@ public class TimeoutsHolder {
     private final boolean useEventLoopTimeouts;
     private final @Nullable RequestTimeoutTimerTask requestTimeoutTask;
     private volatile @Nullable ReadTimeoutTimerTask readTimeoutTask;
-    private final NettyResponseFuture<?> nettyResponseFuture;
+    // Null once retired: a cancelled entry stays in the timer until its next tick and reaches this holder through
+    // its task. Not volatile: whoever misses the clear arms an entry that cancelIfRaced takes back out.
+    @Nullable NettyResponseFuture<?> nettyResponseFuture;
     private volatile InetSocketAddress remoteAddress;
     private final LongSupplier millisClock;
     private final LongSupplier nanoClock;
@@ -159,12 +161,13 @@ public class TimeoutsHolder {
         if (!STARTED.compareAndSet(this, 0, 1)) {
             return;
         }
-        if (requestTimeoutTask != null) {
+        NettyResponseFuture<?> future = nettyResponseFuture;
+        if (requestTimeoutTask != null && future != null) {
             // Per attempt, the configured duration. An absolute deadline was anchored before this holder
             // existed, so there the remainder is the budget, floored at zero: a task armed at zero still runs,
             // and running is how the exchange gets failed.
             long untilDeadline = absoluteDeadline
-                    ? Math.max(remainingBudget(requestTimeoutValue, nettyResponseFuture, nanoClock), 0L) : requestTimeoutValue;
+                    ? Math.max(remainingBudget(requestTimeoutValue, future, nanoClock), 0L) : requestTimeoutValue;
             boolean early = readTimeoutValue != -1 && readTimeoutValue < untilDeadline;
             if (!absoluteDeadline && !early && useEventLoopTimeouts) {
                 // For rehomeOn to re-arm from, anchored where the entry is armed, from the same duration. An
@@ -320,6 +323,12 @@ public class TimeoutsHolder {
     }
 
     private void armRequestTimeoutFrom(RequestTimeoutTimerTask task, long now, long untilDeadline, boolean suspended) {
+        NettyResponseFuture<?> future = nettyResponseFuture;
+        if (future == null) {
+            // Retired while the entry was firing or moving, too early for retire to clean the task.
+            release(task);
+            return;
+        }
         long untilRead = Long.MAX_VALUE;
         int state = readState;
         if (state == READ_PENDING) {
@@ -327,7 +336,7 @@ public class TimeoutsHolder {
         } else if (state == READ_COVERED) {
             // Capped at a whole window, so a wall clock stepping back cannot put the next check out of reach.
             untilRead = suspended ? readTimeoutValue
-                    : Math.min(Math.max(nettyResponseFuture.getLastTouch() + readTimeoutValue - now, 0L), readTimeoutValue);
+                    : Math.min(Math.max(future.getLastTouch() + readTimeoutValue - now, 0L), readTimeoutValue);
         }
         if (untilRead < untilDeadline) {
             armRequestTimeout(task, untilRead, true);
@@ -354,7 +363,11 @@ public class TimeoutsHolder {
             // only schedule a new readTimeout if the requestTimeout doesn't happen first
             if (task == null) {
                 // first call triggered from outside (else is read timeout is re-scheduling itself)
-                task = new ReadTimeoutTimerTask(nettyResponseFuture, requestSender, this, readTimeoutValue);
+                NettyResponseFuture<?> future = nettyResponseFuture;
+                if (future == null) {
+                    return;
+                }
+                task = new ReadTimeoutTimerTask(future, requestSender, this, readTimeoutValue);
             }
             readTimeoutTask = task;
             arm(task, delay);
@@ -388,6 +401,7 @@ public class TimeoutsHolder {
      */
     boolean retire() {
         if (CANCELLED.compareAndSet(this, 0, 1)) {
+            nettyResponseFuture = null;
             release(requestTimeoutTask);
             release(readTimeoutTask);
             return true;

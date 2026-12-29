@@ -88,6 +88,8 @@ public class RequestTimeoutTimerTaskTest {
     // When set, the monotonic clock jumps ahead by this much right after it is next read.
     private long pauseAfterNextNanoReadMillis;
     private int nanoReads;
+    // Runs once, as the monotonic clock is next read.
+    private @Nullable Runnable onNextNanoRead;
     // Runs as each entry is armed, before the scheduler hands its handle back.
     private Consumer<Armed> onArm = entry -> { };
 
@@ -569,6 +571,78 @@ public class RequestTimeoutTimerTaskTest {
         assertTrue(((RequestTimeoutTimerTask) armed.get(0).task).isClaimed());
     }
 
+    @Test
+    public void aRetiredHolderLeavesNoPathFromItsEntriesToTheExchange() {
+        // The request timeout's entry fires before the read timeout starts, which gives each an entry of its own.
+        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
+        fire(0, READ_TIMEOUT_MS / 2);
+        holder.startReadTimeout();
+        assertInstanceOf(RequestTimeoutTimerTask.class, armed.get(1).task);
+        assertInstanceOf(ReadTimeoutTimerTask.class, armed.get(2).task);
+
+        holder.cancel();
+
+        for (Armed entry : armed) {
+            assertNull(entry.task.nettyResponseFuture);
+            assertNull(entry.task.timeoutsHolder.nettyResponseFuture);
+        }
+    }
+
+    @Test
+    public void aHolderRetiredWhileItsEntryFiresLeavesTheNextAttemptAlone() {
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, false, false, null, 0);
+        future.setTimeoutsHolder(holder);
+        holder.startReadTimeout();
+        TimeoutsHolder next = new TimeoutsHolder(timer, null, future, requestSender, config, null, this::millis, this::nanos);
+        // A redirect installs the next attempt's holder once the old entry has claimed its task.
+        onNextNanoRead = () -> future.setTimeoutsHolder(next);
+
+        fire(0, READ_TIMEOUT_MS / 2);
+
+        assertFalse(future.isDone());
+        assertSame(next, future.getTimeoutsHolder());
+        assertEquals(2, armed.size(), "only the next attempt should have armed an entry");
+        assertSame(next, armed.get(1).task.timeoutsHolder);
+        assertFalse(armed.get(1).task.isClaimed());
+        assertTrue(armed.get(0).task.isClaimed());
+        assertNull(armed.get(0).task.nettyResponseFuture);
+    }
+
+    @Test
+    public void aHolderRetiredWhileItMovesToTheLoopArmsNothingThere() {
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, false, true, null, 0);
+        holder.start();
+        holder.startReadTimeout();
+        onNextNanoRead = holder::cancel;
+
+        holder.rehomeOn(loop);
+
+        assertEquals(1, armed.size(), "a retired holder should arm nothing on the loop");
+        verify((Timeout) armed.get(0).timeout).cancel();
+    }
+
+    @Test
+    public void aHolderRetiredBeforeItStartsArmsNothing() {
+        // An absolute deadline is what start() asks the exchange for.
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, true, false, null, 0);
+        holder.cancel();
+
+        holder.start();
+        holder.startReadTimeout();
+
+        assertEquals(0, armed.size());
+    }
+
+    @Test
+    public void aRetiredHolderWithoutARequestTimeoutArmsNoReadTimeout() {
+        TimeoutsHolder holder = startedHolder(-1);
+        holder.cancel();
+
+        holder.startReadTimeout();
+
+        assertEquals(0, armed.size());
+    }
+
     private TimeoutsHolder startedHolder(long requestTimeoutMs) {
         TimeoutsHolder holder = holder(requestTimeoutMs, false, false, null, 0);
         holder.start();
@@ -666,6 +740,11 @@ public class RequestTimeoutTimerTaskTest {
 
     private long nanos() {
         nanoReads++;
+        Runnable hook = onNextNanoRead;
+        if (hook != null) {
+            onNextNanoRead = null;
+            hook.run();
+        }
         long nanos = nanoOrigin + TimeUnit.MILLISECONDS.toNanos(elapsedMillis);
         elapsedMillis += pauseAfterNextNanoReadMillis;
         pauseAfterNextNanoReadMillis = 0;
