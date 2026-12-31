@@ -17,10 +17,12 @@ package org.asynchttpclient.filter;
 
 import org.asynchttpclient.AsyncCompletionHandler;
 import org.asynchttpclient.AsyncHandler;
+import org.asynchttpclient.HttpResponseStatus;
 import org.asynchttpclient.Response;
 import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -32,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -159,6 +162,25 @@ public class ReleasePermitOnCompleteTest {
         }
 
         assertEquals(Integer.MAX_VALUE, available.availablePermits());
+    }
+
+    @Test
+    public void rethrowsWhatTheWrappedHandlerThrows() {
+        IOException failure = new IOException("from handler");
+        AsyncHandler<Object> handler = new AsyncCompletionHandler<Object>() {
+            @Override
+            public State onStatusReceived(HttpResponseStatus status) throws Exception {
+                throw failure;
+            }
+
+            @Override
+            public @Nullable Object onCompleted(@Nullable Response response) {
+                return null;
+            }
+        };
+        AsyncHandler<Object> wrapped = ReleasePermitOnComplete.wrap(handler, new Semaphore(1));
+
+        assertSame(failure, assertThrows(IOException.class, () -> wrapped.onStatusReceived(null)));
     }
 
     private static void awaitBarrier(CyclicBarrier barrier) {
