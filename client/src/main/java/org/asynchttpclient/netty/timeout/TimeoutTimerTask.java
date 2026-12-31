@@ -136,9 +136,24 @@ public abstract class TimeoutTimerTask implements TimerTask {
         return done.get();
     }
 
+    /**
+     * Fails the exchange with a timeout and cancels the sibling one, unless the holder no longer speaks for it.
+     */
     void expire(String message, long time) {
-        LOGGER.debug("{} for {} after {} ms", message, nettyResponseFuture, time);
-        requestSender.abort(nettyResponseFuture.channel(), nettyResponseFuture, new TimeoutException(message));
+        NettyResponseFuture<?> future = nettyResponseFuture;
+        if (retireHolderInCharge(future)) {
+            LOGGER.debug("{} for {} after {} ms", message, future, time);
+            requestSender.abort(future.channel(), future, new TimeoutException(message));
+        }
+    }
+
+    /**
+     * Retires the holder, telling whether it was still the exchange's. One that a completion, a redirect, a retry
+     * or an auth replay took over from while this task was running no longer speaks for the exchange, and the
+     * channel may already be serving the next attempt or, back in the pool, another exchange.
+     */
+    boolean retireHolderInCharge(NettyResponseFuture<?> future) {
+        return timeoutsHolder.retire() && future.getTimeoutsHolder() == timeoutsHolder && !future.isDone();
     }
 
     /**

@@ -146,7 +146,9 @@ public class ReadTimeoutTimerTaskTest {
     }
 
     private ReadTimeoutTimerTask armedReadTimeout(Duration requestTimeout) {
-        holder(requestTimeout).startReadTimeout();
+        TimeoutsHolder holder = holder(requestTimeout);
+        future.setTimeoutsHolder(holder);
+        holder.startReadTimeout();
 
         TimerTask armed = armedTask(1, 0);
         assertSame(ReadTimeoutTimerTask.class, armed.getClass());
