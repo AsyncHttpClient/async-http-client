@@ -17,6 +17,7 @@ package org.asynchttpclient.filter;
 
 import org.asynchttpclient.AsyncHandler;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.HashSet;
@@ -29,6 +30,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link AsyncHandler#onThrowable(Throwable)}. This is done via a dynamic proxy to preserve all interfaces of the wrapped handler.
  */
 public final class ReleasePermitOnComplete {
+
+    // A class already references its interfaces, so caching them on it cannot leak a ClassLoader.
+    private static final ClassValue<Class<?>[]> INTERFACES = new ClassValue<Class<?>[]>() {
+        @Override
+        protected Class<?>[] computeValue(Class<?> type) {
+            return allInterfaces(type);
+        }
+    };
 
     private ReleasePermitOnComplete() {
         // Prevent outside initialization
@@ -46,12 +55,15 @@ public final class ReleasePermitOnComplete {
     public static <T> AsyncHandler<T> wrap(final AsyncHandler<T> handler, final Semaphore available) {
         Class<?> handlerClass = handler.getClass();
         ClassLoader classLoader = handlerClass.getClassLoader();
-        Class<?>[] interfaces = allInterfaces(handlerClass);
+        Class<?>[] interfaces = INTERFACES.get(handlerClass);
         AtomicBoolean permitReleased = new AtomicBoolean();
 
         return (AsyncHandler<T>) Proxy.newProxyInstance(classLoader, interfaces, (proxy, method, args) -> {
             try {
                 return method.invoke(handler, args);
+            } catch (InvocationTargetException e) {
+                // Callers clean up after an Exception only, so an Error has to reach them wrapped in one.
+                throw e.getCause() instanceof Error ? e : e.getCause();
             } finally {
                 switch (method.getName()) {
                     case "onCompleted":

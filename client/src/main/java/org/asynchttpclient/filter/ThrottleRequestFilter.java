@@ -54,8 +54,13 @@ public class ThrottleRequestFilter implements RequestFilter {
             throw new FilterException(String.format("Interrupted Request %s with AsyncHandler %s", ctx.getRequest(), ctx.getAsyncHandler()));
         }
 
-        return new FilterContext.FilterContextBuilder<>(ctx)
-                .asyncHandler(ReleasePermitOnComplete.wrap(ctx.getAsyncHandler(), available))
-                .build();
+        try {
+            return new FilterContext.FilterContextBuilder<>(ctx)
+                    .asyncHandler(ReleasePermitOnComplete.wrap(ctx.getAsyncHandler(), available))
+                    .build();
+        } catch (RuntimeException | Error e) {
+            available.release();
+            throw e;
+        }
     }
 }

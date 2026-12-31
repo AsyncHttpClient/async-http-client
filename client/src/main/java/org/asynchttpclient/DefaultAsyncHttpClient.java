@@ -23,7 +23,6 @@ import io.netty.util.concurrent.DefaultThreadFactory;
 import org.asynchttpclient.channel.ChannelPool;
 import org.asynchttpclient.cookie.CookieEvictionTask;
 import org.asynchttpclient.cookie.CookieStore;
-import org.asynchttpclient.exception.FilterException;
 import org.asynchttpclient.filter.FilterContext;
 import org.asynchttpclient.filter.RequestFilter;
 import org.asynchttpclient.handler.resumable.ResumableAsyncHandler;
@@ -242,10 +241,17 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
         } else {
             FilterContext<T> fc = new FilterContext.FilterContextBuilder<>(handler, request).build();
             try {
-                fc = preProcessRequest(fc);
+                for (RequestFilter asyncFilter : config.getRequestFilters()) {
+                    fc = requireNonNull(asyncFilter.filter(fc), "filterContext");
+                }
+                fc = applyRangeOffset(fc);
             } catch (Exception e) {
-                handler.onThrowable(e);
+                // The handler as the filters that ran left it: one of them may hold a resource until it terminates.
+                fc.getAsyncHandler().onThrowable(e);
                 return new ListenableFuture.CompletedFailure<>("preProcessRequest failed", e);
+            } catch (Error e) {
+                fc.getAsyncHandler().onThrowable(e);
+                throw e;
             }
 
             Request filtered = fc.getRequest();
@@ -255,6 +261,9 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
                 } catch (Exception e) {
                     fc.getAsyncHandler().onThrowable(e);
                     return new ListenableFuture.CompletedFailure<>("Failed to set cookies of request", e);
+                } catch (Error e) {
+                    fc.getAsyncHandler().onThrowable(e);
+                    throw e;
                 }
             }
             return execute(filtered, fc.getAsyncHandler());
@@ -282,22 +291,13 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
         } catch (Exception e) {
             asyncHandler.onThrowable(e);
             return new ListenableFuture.CompletedFailure<>(e);
+        } catch (Error e) {
+            asyncHandler.onThrowable(e);
+            throw e;
         }
     }
 
-    /**
-     * Configure and execute the associated {@link RequestFilter}. This class
-     * may decorate the {@link Request} and {@link AsyncHandler}
-     *
-     * @param fc {@link FilterContext}
-     * @return {@link FilterContext}
-     */
-    private <T> FilterContext<T> preProcessRequest(FilterContext<T> fc) throws FilterException {
-        for (RequestFilter asyncFilter : config.getRequestFilters()) {
-            fc = asyncFilter.filter(fc);
-            requireNonNull(fc, "filterContext");
-        }
-
+    private static <T> FilterContext<T> applyRangeOffset(FilterContext<T> fc) {
         Request request = fc.getRequest();
         if (fc.getAsyncHandler() instanceof ResumableAsyncHandler) {
             request = ((ResumableAsyncHandler) fc.getAsyncHandler()).adjustRequestRange(request);
@@ -306,8 +306,7 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
         if (request.getRangeOffset() != 0) {
             request = withRangeHeader(request, "bytes=" + request.getRangeOffset() + '-');
         }
-        fc = new FilterContext.FilterContextBuilder<>(fc).request(request).build();
-        return fc;
+        return new FilterContext.FilterContextBuilder<>(fc).request(request).build();
     }
 
     /**

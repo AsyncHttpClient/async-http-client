@@ -16,8 +16,10 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.asynchttpclient.AbstractBasicTest;
+import org.asynchttpclient.AsyncCompletionHandlerBase;
 import org.asynchttpclient.AsyncHttpClient;
 import org.asynchttpclient.Response;
+import org.asynchttpclient.exception.FilterException;
 import org.eclipse.jetty.server.Request;
 import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -77,6 +80,87 @@ public class FilterTest extends AbstractBasicTest {
         try (AsyncHttpClient client = asyncHttpClient(config().addRequestFilter(new ThrottleRequestFilter(0, 1000)))) {
             assertThrows(Exception.class, () -> client.preparePost(getTargetUrl()).execute().get());
         }
+    }
+
+    @Test
+    public void throttlePermitIsReleasedWhenALaterRequestFilterFails() throws Exception {
+        final AtomicBoolean refuse = new AtomicBoolean(true);
+        RequestFilter refusingFilter = new RequestFilter() {
+            @Override
+            public <T> FilterContext<T> filter(FilterContext<T> ctx) throws FilterException {
+                if (refuse.getAndSet(false)) {
+                    throw new FilterException("refused");
+                }
+                return ctx;
+            }
+        };
+
+        try (AsyncHttpClient client = asyncHttpClient(config()
+                .addRequestFilter(new ThrottleRequestFilter(1, 100))
+                .addRequestFilter(refusingFilter))) {
+            assertThrows(ExecutionException.class, () -> client.preparePost(getTargetUrl()).execute().get());
+            assertEquals(200, client.preparePost(getTargetUrl()).execute().get().getStatusCode());
+        }
+    }
+
+    @Test
+    public void throttlePermitIsReleasedWhenALaterRequestFilterThrowsAnError() throws Exception {
+        final AtomicBoolean fail = new AtomicBoolean(true);
+        RequestFilter failingFilter = new RequestFilter() {
+            @Override
+            public <T> FilterContext<T> filter(FilterContext<T> ctx) {
+                if (fail.getAndSet(false)) {
+                    throw new StackOverflowError();
+                }
+                return ctx;
+            }
+        };
+
+        try (AsyncHttpClient client = asyncHttpClient(config()
+                .addRequestFilter(new ThrottleRequestFilter(1, 100))
+                .addRequestFilter(failingFilter))) {
+            assertThrows(StackOverflowError.class, () -> client.preparePost(getTargetUrl()).execute());
+            assertEquals(200, client.preparePost(getTargetUrl()).execute().get().getStatusCode());
+        }
+    }
+
+    @Test
+    public void throttlePermitIsReleasedWhenAHandlerCallbackThrowsAnError() throws Exception {
+        try (AsyncHttpClient client = asyncHttpClient(config().addRequestFilter(new ThrottleRequestFilter(1, 100)))) {
+            Response response = client.preparePost(getTargetUrl()).execute(new AsyncCompletionHandlerBase() {
+                @Override
+                public void onConnectionPoolAttempt() {
+                    throw new StackOverflowError();
+                }
+            }).get();
+            assertEquals(200, response.getStatusCode());
+            assertEquals(200, client.preparePost(getTargetUrl()).execute().get().getStatusCode());
+        }
+    }
+
+    @Test
+    public void throttlePermitIsReleasedWhenTheProxySelectorThrowsAnError() throws Exception {
+        final AtomicBoolean fail = new AtomicBoolean(true);
+        try (AsyncHttpClient client = asyncHttpClient(config()
+                .addRequestFilter(new ThrottleRequestFilter(1, 100))
+                .setProxyServerSelector(uri -> {
+                    if (fail.getAndSet(false)) {
+                        throw new StackOverflowError();
+                    }
+                    return null;
+                }))) {
+            assertThrows(StackOverflowError.class, () -> client.preparePost(getTargetUrl()).execute());
+            assertEquals(200, client.preparePost(getTargetUrl()).execute().get().getStatusCode());
+        }
+    }
+
+    @Test
+    public void throttlePermitIsReleasedWhenTheHandlerCannotBeWrapped() {
+        ThrottleRequestFilter filter = new ThrottleRequestFilter(1, 0);
+        FilterContext<Response> ctx = new FilterContext.FilterContextBuilder<Response>(null, null).build();
+
+        assertThrows(NullPointerException.class, () -> filter.filter(ctx));
+        assertThrows(NullPointerException.class, () -> filter.filter(ctx));
     }
 
     @Test
