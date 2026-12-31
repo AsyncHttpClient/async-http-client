@@ -94,7 +94,7 @@ public final class StoreCookies {
             }
         }
         for (Cookie cookie : stored) {
-            if (!removed.contains(fold(cookie.name()))
+            if ((removed.isEmpty() || !removed.contains(fold(cookie.name())))
                     && !hasCookieNamed(rebound == null ? cookies : rebound, cookie.name())) {
                 if (rebound == null) {
                     rebound = new ArrayList<>(cookies.size() + stored.size());
