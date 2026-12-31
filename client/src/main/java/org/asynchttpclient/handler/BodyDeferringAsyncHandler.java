@@ -105,12 +105,10 @@ public class BodyDeferringAsyncHandler implements AsyncHandler<Response> {
         // onCompleted()
         // methods will never be invoked, leaving caller of getResponse() method
         // blocked forever.
+        semaphore.acquireUninterruptibly();
         try {
-            semaphore.acquire();
-        } catch (InterruptedException e) {
-            // Ignore
-        } finally {
             headersArrived.countDown();
+        } finally {
             semaphore.release();
         }
 
@@ -184,16 +182,14 @@ public class BodyDeferringAsyncHandler implements AsyncHandler<Response> {
 
         closeOut();
 
+        semaphore.acquireUninterruptibly();
         try {
-            semaphore.acquire();
             if (throwable != null) {
                 throw new IOException(throwable);
             } else {
                 // sending out current response
                 return responseBuilder.build();
             }
-        } catch (InterruptedException e) {
-            return null;
         } finally {
             semaphore.release();
         }
@@ -224,8 +220,8 @@ public class BodyDeferringAsyncHandler implements AsyncHandler<Response> {
         // block here as long as headers arrive
         headersArrived.await();
 
+        semaphore.acquire();
         try {
-            semaphore.acquire();
             Response headers = response;
             if (headers != null) {
                 // A failure recorded after the headers belongs to the body and is reported by the future.
