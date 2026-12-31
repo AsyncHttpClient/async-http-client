@@ -25,7 +25,7 @@ import org.asynchttpclient.cookie.CookieEvictionTask;
 import org.asynchttpclient.cookie.CookieStore;
 import org.asynchttpclient.filter.FilterContext;
 import org.asynchttpclient.filter.RequestFilter;
-import org.asynchttpclient.handler.resumable.ResumableAsyncHandler;
+import org.asynchttpclient.handler.resumable.RequestRangeAdjuster;
 import org.asynchttpclient.netty.channel.ChannelManager;
 import org.asynchttpclient.netty.request.NettyRequestSender;
 import org.jetbrains.annotations.Nullable;
@@ -236,7 +236,8 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
             return new ListenableFuture.CompletedFailure<>("Failed to set cookies of request", e);
         }
 
-        if (noRequestFilters) {
+        // The range offset is applied where the request filters are.
+        if (noRequestFilters && request.getRangeOffset() == 0 && !(handler instanceof RequestRangeAdjuster)) {
             return execute(request, handler);
         } else {
             FilterContext<T> fc = new FilterContext.FilterContextBuilder<>(handler, request).build();
@@ -299,8 +300,8 @@ public class DefaultAsyncHttpClient implements AsyncHttpClient {
 
     private static <T> FilterContext<T> applyRangeOffset(FilterContext<T> fc) {
         Request request = fc.getRequest();
-        if (fc.getAsyncHandler() instanceof ResumableAsyncHandler) {
-            request = ((ResumableAsyncHandler) fc.getAsyncHandler()).adjustRequestRange(request);
+        if (fc.getAsyncHandler() instanceof RequestRangeAdjuster) {
+            request = ((RequestRangeAdjuster) fc.getAsyncHandler()).adjustRequestRange(request);
         }
 
         if (request.getRangeOffset() != 0) {

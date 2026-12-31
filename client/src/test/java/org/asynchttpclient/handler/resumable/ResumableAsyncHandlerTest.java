@@ -121,7 +121,8 @@ public class ResumableAsyncHandlerTest {
                 .build();
         MapResumableProcessor processor = new MapResumableProcessor();
         processor.put(request.getUrl(), 5000);
-        Request expected = request.toBuilder().setHeader(RANGE, "bytes=5000-").build();
+        // The range offset wins over the handler's stored offset.
+        Request expected = request.toBuilder().setHeader(RANGE, "bytes=7-").build();
 
         Request newRequest = new ResumableAsyncHandler(processor).adjustRequestRange(request);
 
@@ -285,6 +286,54 @@ public class ResumableAsyncHandlerTest {
 
         assertSame(request, newRequest);
         assertEquals("bytes=10-", newRequest.getHeaders().get(RANGE));
+    }
+
+    @Test
+    public void testAdjustRangeIgnoresIndexOfOtherHandler() {
+        ResumableAsyncHandler handler = new ResumableAsyncHandler();
+        MapResumableProcessor processor = new MapResumableProcessor();
+        processor.put("http://test/url", 5000);
+        new ResumableAsyncHandler(processor);
+        Request request = get("http://test/url").build();
+
+        assertSame(request, handler.adjustRequestRange(request));
+    }
+
+    @Test
+    public void testAdjustRangeCountsBytesThatDecoratedHandlerFailedOn() throws Exception {
+        @SuppressWarnings("unchecked")
+        AsyncHandler<Response> decorated = mock(AsyncHandler.class);
+        when(decorated.onBodyPartReceived(any())).thenThrow(new IOException());
+        HttpResponseBodyPart bodyPart = mock(HttpResponseBodyPart.class);
+        when(bodyPart.getBodyPartBytes()).thenReturn(new byte[4]);
+        ResumableAsyncHandler handler = new ResumableAsyncHandler(5, decorated);
+        Request request = handler.adjustRequestRange(get("http://test/url").build());
+
+        assertThrows(IOException.class, () -> handler.onBodyPartReceived(bodyPart));
+
+        assertEquals("bytes=9-", handler.adjustRequestRange(request).getHeaders().get(RANGE));
+    }
+
+    @Test
+    public void testAdjustRangeCountsFromStartWithoutStatus() throws Exception {
+        HttpResponseBodyPart bodyPart = mock(HttpResponseBodyPart.class);
+        when(bodyPart.getBodyPartBytes()).thenReturn(new byte[4]);
+        ResumableAsyncHandler handler = new ResumableAsyncHandler();
+        Request request = handler.adjustRequestRange(get("http://test/url").setRangeOffset(5).build());
+
+        handler.onBodyPartReceived(bodyPart);
+
+        assertEquals("bytes=9-", handler.adjustRequestRange(request).getHeaders().get(RANGE));
+    }
+
+    @Test
+    public void testAdjustRangePrefersEmptyListenerToIndex() {
+        MapResumableProcessor processor = new MapResumableProcessor();
+        processor.put("http://test/url", 5000);
+        Request request = get("http://test/url").build();
+
+        assertSame(request, new ResumableAsyncHandler(processor).setResumableListener(mock(ResumableListener.class))
+                .adjustRequestRange(request));
     }
 
     @Test

@@ -41,6 +41,7 @@ import org.asynchttpclient.cookie.ThreadSafeCookieStore;
 import org.asynchttpclient.exception.FilterException;
 import org.asynchttpclient.filter.FilterContext;
 import org.asynchttpclient.filter.RequestFilter;
+import org.asynchttpclient.filter.ThrottleRequestFilter;
 import org.asynchttpclient.handler.resumable.MapResumableProcessor;
 import org.asynchttpclient.handler.resumable.ResumableAsyncHandler;
 import org.asynchttpclient.request.body.generator.ByteArrayBodyGenerator;
@@ -592,6 +593,82 @@ public class DefaultAsyncHttpClientTest {
     }
 
     @Test
+    public void testRangeOffsetIsAppliedWithoutRequestFilter() throws Exception {
+        try (ServerSocket server = loopbackServer()) {
+            Request request = get("http://127.0.0.1:" + server.getLocalPort() + "/").setRangeOffset(5).build();
+
+            List<String> head = sendToRawServer(server, request, new AsyncCompletionHandlerBase(), config());
+
+            assertEquals(List.of("bytes=5-"), headerValues(head, "Range"));
+        }
+    }
+
+    @Test
+    public void testResumableHandlerIsAppliedWithoutRequestFilter() throws Exception {
+        try (ServerSocket server = loopbackServer()) {
+            Request request = get("http://127.0.0.1:" + server.getLocalPort() + "/").build();
+
+            List<String> head = sendToRawServer(server, request, new ResumableAsyncHandler(5000), config());
+
+            assertEquals(List.of("bytes=5000-"), headerValues(head, "Range"));
+        }
+    }
+
+    @Test
+    public void testResumableHandlerIsAppliedWhenThrottled() throws Exception {
+        try (ServerSocket server = loopbackServer()) {
+            Request request = get("http://127.0.0.1:" + server.getLocalPort() + "/").build();
+
+            List<String> head = sendToRawServer(server, request, new ResumableAsyncHandler(5000),
+                    config().addRequestFilter(new ThrottleRequestFilter(1)));
+
+            assertEquals(List.of("bytes=5000-"), headerValues(head, "Range"));
+        }
+    }
+
+    @Test
+    public void testStoreCookiesDoNotFollowAdjustedRequestToOtherOrigin() throws Exception {
+        CookieStore cookieStore = new ThreadSafeCookieStore();
+        cookieStore.add(Uri.create("http://localhost/"), cookie("session", "s"));
+        try (ServerSocket server = loopbackServer()) {
+            String mirror = "http://127.0.0.1:" + server.getLocalPort() + "/";
+            ResumableAsyncHandler handler = new ResumableAsyncHandler() {
+                @Override
+                public Request adjustRequestRange(Request request) {
+                    return request.toBuilder().setUrl(mirror).build();
+                }
+            };
+
+            List<String> head = sendToRawServer(server, get("http://localhost/").build(), handler,
+                    config().setCookieStore(cookieStore));
+
+            assertEquals(List.of(), headerValues(head, "Cookie"));
+        }
+    }
+
+    @Test
+    public void testRangeOffsetDoesNotRestoreStoreCookieRemovedByFilter() throws Exception {
+        CookieStore cookieStore = new ThreadSafeCookieStore();
+        cookieStore.add(Uri.create("http://127.0.0.1/"), cookie("session", "s"));
+        RequestFilter removeCookies = new RequestFilter() {
+            @Override
+            public <T> FilterContext<T> filter(FilterContext<T> ctx) {
+                Request request = ctx.getRequest().toBuilder().setCookies(List.of()).build();
+                return new FilterContext.FilterContextBuilder<>(ctx).request(request).build();
+            }
+        };
+        try (ServerSocket server = loopbackServer()) {
+            Request request = get("http://127.0.0.1:" + server.getLocalPort() + "/").setRangeOffset(5).build();
+
+            List<String> head = sendToRawServer(server, request, new AsyncCompletionHandlerBase(),
+                    config().setCookieStore(cookieStore).addRequestFilter(removeCookies));
+
+            assertEquals(List.of("bytes=5-"), headerValues(head, "Range"));
+            assertEquals(List.of(), headerValues(head, "Cookie"));
+        }
+    }
+
+    @Test
     public void testRangeOffsetKeepsOtherRequestFields() throws Exception {
         Request request = new RequestBuilder("POST")
                 .setUrl("http://localhost/url?x=1")
@@ -654,15 +731,19 @@ public class DefaultAsyncHttpClientTest {
     }
 
     private static List<String> sendToRawServer(ServerSocket server, Request request, AsyncHandler<Response> handler) throws Exception {
-        server.setSoTimeout(10_000);
-        // The range offset is applied only on the path that runs the request filters.
         RequestFilter passThrough = new RequestFilter() {
             @Override
             public <T> FilterContext<T> filter(FilterContext<T> ctx) {
                 return ctx;
             }
         };
-        try (AsyncHttpClient client = asyncHttpClient(config().addRequestFilter(passThrough))) {
+        return sendToRawServer(server, request, handler, config().addRequestFilter(passThrough));
+    }
+
+    private static List<String> sendToRawServer(ServerSocket server, Request request, AsyncHandler<Response> handler,
+                                                DefaultAsyncHttpClientConfig.Builder config) throws Exception {
+        server.setSoTimeout(10_000);
+        try (AsyncHttpClient client = asyncHttpClient(config)) {
             ListenableFuture<Response> future = client.executeRequest(request, handler);
             List<String> head = new ArrayList<>();
             try (Socket socket = server.accept()) {

@@ -23,8 +23,8 @@ public class ResumableIOExceptionFilter implements IOExceptionFilter {
 
     @Override
     public <T> FilterContext<T> filter(FilterContext<T> ctx) {
-        if (ctx.getIOException() != null && ctx.getAsyncHandler() instanceof ResumableAsyncHandler) {
-            Request request = ((ResumableAsyncHandler) ctx.getAsyncHandler()).adjustRequestRange(ctx.getRequest());
+        if (ctx.getIOException() != null && ctx.getAsyncHandler() instanceof RequestRangeAdjuster) {
+            Request request = ((RequestRangeAdjuster) ctx.getAsyncHandler()).adjustRequestRange(ctx.getRequest());
             return new FilterContext.FilterContextBuilder<>(ctx).request(request).replayRequest(true).build();
         }
         return ctx;

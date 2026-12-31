@@ -44,24 +44,37 @@ import static io.netty.handler.codec.http.HttpHeaderNames.RANGE;
  * <br>
  * In case of a JVM crash/shutdown, you can create an instance of this class and pass the last valid bytes position.
  * <p>
+ * Use one handler per download. Executing it again after a failure continues that download.
+ * <p>
  * Beware that it registers a shutdown hook, that will cause a ClassLoader leak when used in an appserver and only redeploying the application.
  */
-public class ResumableAsyncHandler implements AsyncHandler<Response> {
+public class ResumableAsyncHandler implements AsyncHandler<Response>, RequestRangeAdjuster {
     private static final Logger LOGGER = LoggerFactory.getLogger(ResumableAsyncHandler.class);
     private static final ResumableIndexThread resumeIndexThread = new ResumableIndexThread();
     private static Map<String, Long> resumableIndex = Collections.emptyMap();
 
+    private final long initialOffset;
+    private boolean initialOffsetGiven;
     private final AtomicLong byteTransferred;
     private final ResumableProcessor resumableProcessor;
+    private final Map<String, Long> index;
     private final @Nullable AsyncHandler<Response> decoratedAsyncHandler;
     private final boolean accumulateBody;
     private String url = "";
+    // The offset this handler asked for last.
+    private long requestedOffset;
+    // The position of the next body part of the current response.
+    private long responseOffset;
+    // Whether a body started and did not end, so that the next request has to continue it.
+    private boolean partial;
     private final ResponseBuilder responseBuilder = new ResponseBuilder();
     private ResumableListener resumableListener = new NULLResumableListener();
 
     private ResumableAsyncHandler(long byteTransferred, @Nullable ResumableProcessor resumableProcessor,
                                   @Nullable AsyncHandler<Response> decoratedAsyncHandler, boolean accumulateBody) {
 
+        initialOffset = byteTransferred;
+        requestedOffset = byteTransferred;
         this.byteTransferred = new AtomicLong(byteTransferred);
 
         if (resumableProcessor == null) {
@@ -69,7 +82,8 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
         }
         this.resumableProcessor = resumableProcessor;
 
-        resumableIndex = resumableProcessor.load();
+        index = resumableProcessor.load();
+        resumableIndex = index;
         resumeIndexThread.addResumableProcessor(resumableProcessor);
 
         this.decoratedAsyncHandler = decoratedAsyncHandler;
@@ -94,6 +108,7 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
 
     public ResumableAsyncHandler(long byteTransferred, AsyncHandler<Response> decoratedAsyncHandler) {
         this(byteTransferred, new PropertiesBasedResumableProcessor(), decoratedAsyncHandler, false);
+        initialOffsetGiven = true;
     }
 
     public ResumableAsyncHandler(ResumableProcessor resumableProcessor) {
@@ -109,7 +124,13 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
         responseBuilder.accumulate(status);
         if (status.getStatusCode() == 200 || status.getStatusCode() == 206) {
             url = status.getUri().toUrl();
+            // A 200 ignores the range.
+            responseOffset = status.getStatusCode() == 200 ? 0 : requestedOffset;
         } else {
+            if (status.getStatusCode() == 416) {
+                // The saved offset would fail every later download as well.
+                resumableProcessor.remove(status.getUri().toUrl());
+            }
             return AsyncHandler.State.ABORT;
         }
 
@@ -142,13 +163,20 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
         } catch (IOException ex) {
             return AsyncHandler.State.ABORT;
         }
+        responseOffset += bodyPart.getBodyPartBytes().length;
+        byteTransferred.set(responseOffset);
+        partial = true;
 
         if (decoratedAsyncHandler != null) {
             state = decoratedAsyncHandler.onBodyPartReceived(bodyPart);
         }
 
-        byteTransferred.addAndGet(bodyPart.getBodyPartBytes().length);
         resumableProcessor.put(url, byteTransferred.get());
+        if (bodyPart.isLast() && state == State.CONTINUE) {
+            // A handler used again starts another download.
+            partial = false;
+            byteTransferred.set(requestedOffset);
+        }
 
         return state;
     }
@@ -189,25 +217,25 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
 
     /**
      * Invoke this API if you want to set the Range header on your {@link Request} based on the last valid bytes
-     * position.
+     * position, or on {@link Request#getRangeOffset()} if the request has one and no bytes were received yet.
      *
      * @param request {@link Request}
      * @return a {@link Request} with the Range header properly set, or {@code request} itself when it needs no Range
-     * header (it has one, or no bytes were transferred yet) and has the charset and lists that a built request has.
+     * header (it has one that this handler did not set, or no bytes were transferred yet) and has the charset and lists
+     * that a built request has.
      */
+    @Override
     public Request adjustRequestRange(Request request) {
-        Long ri = resumableIndex.get(request.getUrl());
-        if (ri != null) {
-            byteTransferred.set(ri);
-        }
-
-        // The Resumable
-        if (resumableListener != null && resumableListener.length() > 0 && byteTransferred.get() != resumableListener.length()) {
-            byteTransferred.set(resumableListener.length());
+        String range = request.getHeaders().get(RANGE);
+        boolean ownRange = range != null && range.equals("bytes=" + requestedOffset + '-');
+        if (!ownRange && (!partial || request.getRangeOffset() != 0)) {
+            byteTransferred.set(startOffset(request));
         }
 
         long offset = byteTransferred.get();
-        boolean addRange = offset != 0 && request.getHeaders().get(RANGE) == null;
+        requestedOffset = offset;
+        responseOffset = offset;
+        boolean addRange = offset != 0 && (range == null || ownRange);
         // A DefaultRequest from the public constructor may carry null where build() sets a charset and lists.
         if (!addRange && request.getCharset() != null && request.getCookies() != null && request.getFormParams() != null
                 && request.getBodyParts() != null) {
@@ -222,8 +250,27 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
         return builder.build();
     }
 
+    private long startOffset(Request request) {
+        if (request.getRangeOffset() != 0) {
+            return request.getRangeOffset();
+        }
+        long length = resumableListener == null ? 0 : resumableListener.length();
+        if (length > 0) {
+            return length;
+        }
+        // A listener that is set, or a body to accumulate, holds none of the bytes that the index knows of.
+        if (!initialOffsetGiven && !accumulateBody && resumableListener instanceof NULLResumableListener) {
+            Long saved = index.get(request.getUrl());
+            if (saved != null) {
+                return saved;
+            }
+        }
+        return initialOffset;
+    }
+
     /**
-     * Set a {@link ResumableListener}
+     * Set a {@link ResumableListener}. A download starts at its {@link ResumableListener#length()}; if that is 0, an
+     * offset saved by a {@link ResumableProcessor} is not used.
      *
      * @param resumableListener a {@link ResumableListener}
      * @return this
@@ -323,15 +370,8 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
 
     private static class NULLResumableListener implements ResumableListener {
 
-        private long length;
-
-        private NULLResumableListener() {
-            length = 0L;
-        }
-
         @Override
         public void onBytesReceived(ByteBuffer byteBuffer) {
-            length += byteBuffer.remaining();
         }
 
         @Override
@@ -340,7 +380,7 @@ public class ResumableAsyncHandler implements AsyncHandler<Response> {
 
         @Override
         public long length() {
-            return length;
+            return 0;
         }
     }
 }
