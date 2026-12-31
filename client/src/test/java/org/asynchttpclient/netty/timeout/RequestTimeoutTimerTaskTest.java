@@ -184,6 +184,79 @@ public class RequestTimeoutTimerTaskTest {
     }
 
     @Test
+    public void aReadTimeoutStartedTwiceTakesOneEntry() {
+        // The request timeout is disabled, so nothing but an entry of its own can serve the read timeout. An HTTP/1.1
+        // Expect: 100-continue request starts it with the headers and again with the body.
+        TimeoutsHolder holder = startedHolder(-1);
+        holder.startReadTimeout();
+        holder.startReadTimeout();
+
+        holder.cancel();
+
+        assertReadTimeoutEntries(1);
+        assertCancelledAndUnpinned(armed.get(0));
+    }
+
+    @Test
+    public void aReadTimeoutStartedTwiceAfterTheSharedEntryFiredTakesOneEntry() {
+        TimeoutsHolder holder = startedHolder(REQUEST_TIMEOUT_MS);
+        fire(0, READ_TIMEOUT_MS);
+        holder.startReadTimeout();
+        holder.startReadTimeout();
+
+        holder.cancel();
+
+        assertReadTimeoutEntries(1);
+        assertCancelledAndUnpinned(armed.get(2));
+    }
+
+    @Test
+    public void aReadTimeoutStartedBeforeAndAfterTheHolderIsStartedTakesOneEntry() {
+        TimeoutsHolder holder = holder(REQUEST_TIMEOUT_MS, false, false, null, 0);
+        holder.startReadTimeout();
+        holder.start();
+        assertEquals(REQUEST_TIMEOUT_MS, armed.get(1).delay, "the read timeout already has an entry to check it");
+        holder.startReadTimeout();
+
+        holder.cancel();
+
+        assertReadTimeoutEntries(1);
+        assertCancelledAndUnpinned(armed.get(0));
+    }
+
+    @Test
+    public void aReadTimeoutStartedTwiceIsMeasuredFromTheLastTouch() {
+        TimeoutsHolder holder = startedHolder(-1);
+        holder.startReadTimeout();
+        // The body follows the headers 600 ms later, which touches the future.
+        wallOrigin -= 600;
+        holder.startReadTimeout();
+
+        fire(0, READ_TIMEOUT_MS);
+        assertFalse(future.isDone(), "the read window should run from the body");
+        assertEquals(2, armed.size());
+        assertEquals(600, armed.get(1).delay);
+
+        fire(1, READ_TIMEOUT_MS + 600);
+        assertTimedOut("Read timeout");
+    }
+
+    @Test
+    public void aReadTimeoutStartedTwiceLeavesTheNextAttemptAlone() {
+        TimeoutsHolder holder = holder(-1, false, false, null, 0);
+        future.setTimeoutsHolder(holder);
+        holder.startReadTimeout();
+        holder.startReadTimeout();
+        // A redirect: the next attempt is still connecting, so its read timeout has not started.
+        future.setTimeoutsHolder(new TimeoutsHolder(timer, null, future, requestSender, config, null,
+                this::millis, this::nanos));
+
+        fire(0, READ_TIMEOUT_MS);
+
+        assertFalse(future.isDone(), "the next attempt should not be failed by a read timeout of the previous one");
+    }
+
+    @Test
     public void anAttemptWithNothingToReArmDoesNotReadTheMonotonicClock() {
         // The default: a read timeout no shorter than the request timeout, on the timer.
         TimeoutsHolder holder = startedHolder(READ_TIMEOUT_MS);
@@ -767,6 +840,17 @@ public class RequestTimeoutTimerTaskTest {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
+    }
+
+    private void assertReadTimeoutEntries(int expected) {
+        assertEquals(expected, armed.stream().filter(entry -> entry.task instanceof ReadTimeoutTimerTask).count(),
+                "entries armed for the read timeout");
+    }
+
+    private static void assertCancelledAndUnpinned(Armed entry) {
+        assertInstanceOf(ReadTimeoutTimerTask.class, entry.task);
+        verify((Timeout) entry.timeout).cancel();
+        assertNull(entry.task.nettyResponseFuture, "a cancelled entry should not pin the exchange");
     }
 
     private void assertTimedOut(String prefix) {
