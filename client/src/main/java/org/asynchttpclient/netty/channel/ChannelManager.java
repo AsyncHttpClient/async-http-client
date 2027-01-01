@@ -552,13 +552,25 @@ public class ChannelManager {
 
     /**
      * The per-host base partition key under which an HTTP/2 connection registered with {@code partitionKey}
-     * is grouped. For a {@link RoundRobinPartitionKey} that is its base (without the pinned IP); for any
-     * other key the key is already the base.
+     * is grouped. For a {@link RoundRobinPartitionKey} or an {@link ExplicitAddressPartitionKey} that is its
+     * base (without the pinned IP / explicit address); for any other key the key is already the base.
+     * Grouping waiters per host is what wakes a permit-starved request when a connection registers for a
+     * different explicit address of the same host: it cannot multiplex onto that connection, but the
+     * registration frees the per-host permit, so the waiter retries the permit instead of waiting out
+     * connectTimeout (see NettyRequestSender.Http2ConnectionWaiter). The registry itself stays keyed by
+     * the full partition key inside the per-host bucket, so exact-address lookup is unchanged.
      */
     private static Object baseKeyOf(Object partitionKey) {
-        return partitionKey instanceof RoundRobinPartitionKey
-                ? ((RoundRobinPartitionKey) partitionKey).getBaseKey()
-                : partitionKey;
+        Object key = partitionKey;
+        while (true) {
+            if (key instanceof RoundRobinPartitionKey) {
+                key = ((RoundRobinPartitionKey) key).getBaseKey();
+            } else if (key instanceof ExplicitAddressPartitionKey) {
+                key = ((ExplicitAddressPartitionKey) key).getBaseKey();
+            } else {
+                return key;
+            }
+        }
     }
 
     /**

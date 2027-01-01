@@ -369,6 +369,13 @@ public final class NettyConnectListener<T> {
             }
             return;
         }
+        if (!(partitionKey instanceof RoundRobinPartitionKey)) {
+            // Free the permit BEFORE registering: registration wakes permit-starved waiters for this
+            // host synchronously, and a waiter that cannot use this connection (it pinned a different
+            // explicit address, or none) retries the permit in that wake. Releasing afterwards would
+            // make that retry fail and strand it until connectTimeout even though the permit is free.
+            releasePermitOnce(semaphore, permit);
+        }
         channelManager.registerHttp2Connection(partitionKey, channel);
         if (partitionKey instanceof RoundRobinPartitionKey) {
             // The permit must be freed as soon as the connection stops serving new requests: on close, or
@@ -378,8 +385,6 @@ public final class NettyConnectListener<T> {
             if (state != null) {
                 state.setPermitRelease(() -> releasePermitOnce(semaphore, permit));
             }
-        } else {
-            releasePermitOnce(semaphore, permit);
         }
     }
 

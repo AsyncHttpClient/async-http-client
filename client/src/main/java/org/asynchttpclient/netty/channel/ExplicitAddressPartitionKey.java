@@ -17,6 +17,7 @@ package org.asynchttpclient.netty.channel;
 
 import org.jetbrains.annotations.Nullable;
 
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.util.Objects;
 
@@ -39,10 +40,14 @@ public final class ExplicitAddressPartitionKey {
 
     private final Object baseKey;
     private final InetAddress address;
+    // InetAddress.equals ignores the IPv6 scope id, so two link-local addresses that differ
+    // only by interface would otherwise share a key and reuse each other connections.
+    private final int scopeId;
 
     private ExplicitAddressPartitionKey(Object baseKey, InetAddress address) {
         this.baseKey = baseKey;
         this.address = address;
+        this.scopeId = address instanceof Inet6Address ? ((Inet6Address) address).getScopeId() : 0;
     }
 
     /**
@@ -73,12 +78,12 @@ public final class ExplicitAddressPartitionKey {
             return false;
         }
         ExplicitAddressPartitionKey that = (ExplicitAddressPartitionKey) o;
-        return Objects.equals(baseKey, that.baseKey) && Objects.equals(address, that.address);
+        return scopeId == that.scopeId && Objects.equals(baseKey, that.baseKey) && Objects.equals(address, that.address);
     }
 
     @Override
     public int hashCode() {
-        return 31 * Objects.hashCode(baseKey) + Objects.hashCode(address);
+        return 31 * (31 * Objects.hashCode(baseKey) + Objects.hashCode(address)) + scopeId;
     }
 
     @Override

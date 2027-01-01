@@ -1655,9 +1655,17 @@ public final class NettyRequestSender {
         private final Object waitKey;
         private final AtomicBoolean claimed = new AtomicBoolean();
         private volatile Timeout deadline;
+        // Absolute deadline, carried across re-arms so an unusable wake cannot extend the wait.
+        private final long deadlineNanos;
 
         Http2ConnectionWaiter(Request request, ProxyServer proxy, NettyResponseFuture<T> future,
                 AsyncHandler<T> asyncHandler, Object override, IOException semaphoreException) {
+            this(request, proxy, future, asyncHandler, override, semaphoreException,
+                    System.nanoTime() + config.getConnectTimeout().toNanos());
+        }
+
+        private Http2ConnectionWaiter(Request request, ProxyServer proxy, NettyResponseFuture<T> future,
+                AsyncHandler<T> asyncHandler, Object override, IOException semaphoreException, long deadlineNanos) {
             this.request = request;
             this.proxy = proxy;
             this.future = future;
@@ -1665,6 +1673,7 @@ public final class NettyRequestSender {
             this.override = override;
             this.semaphoreException = semaphoreException;
             this.waitKey = future.getPartitionKey();
+            this.deadlineNanos = deadlineNanos;
         }
 
         void arm() {
@@ -1677,8 +1686,8 @@ public final class NettyRequestSender {
                 return;
             }
             // Assign the deadline before the recheck so it exists (and is cancellable) if a wake races in.
-            deadline = nettyTimer.newTimeout(t -> fireTimeout(),
-                    config.getConnectTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            long remainingMillis = Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            deadline = nettyTimer.newTimeout(t -> fireTimeout(), remainingMillis, TimeUnit.MILLISECONDS);
             if (claimed.get()) {
                 // A registration woke us between addHttp2ConnectionWaiter and assigning `deadline`; cancel
                 // the now-orphaned timeout (accept() could not, as `deadline` was still null then).
@@ -1720,9 +1729,43 @@ public final class NettyRequestSender {
             }
             if (channel == null) {
                 abort(null, future, semaphoreException);
+            } else if (!canMultiplexOnto(channel)) {
+                // Woken per host by a connection this request must not use: it pinned a different
+                // explicit address, or pinned none while that connection was opened to a pinned
+                // address. The registration freed the per-host permit (released before register in
+                // NettyConnectListener), so retry it and open our own connection; if another
+                // request took it first, re-arm for the next registration within the same deadline.
+                if (reacquirePermit(future)) {
+                    connectNewChannel(request, proxy, future, asyncHandler);
+                } else if (deadlineNanos > System.nanoTime()) {
+                    new Http2ConnectionWaiter<>(request, proxy, future, asyncHandler, override,
+                            semaphoreException, deadlineNanos).arm();
+                } else {
+                    abort(null, future, semaphoreException);
+                }
             } else if (buildForHttp2Connection(request, proxy, future, asyncHandler)) {
                 sendRequestWithOpenChannel(future, asyncHandler, channel);
             }
+        }
+
+        // Whether multiplexing onto the woken connection respects this request address pinning.
+        // Exact key match always does. A sibling-IP (round-robin) connection does when neither
+        // side carries an explicit-address scope; any explicit-address mismatch does not.
+        private boolean canMultiplexOnto(Channel channel) {
+            Http2ConnectionState state = channel.attr(Http2ConnectionState.HTTP2_STATE_KEY).get();
+            Object channelKey = state != null ? state.getPartitionKey() : null;
+            if (channelKey == null) {
+                return true;
+            }
+            Object h2Key = override != null ? override : partitionKeyFor(request, proxy);
+            if (h2Key.equals(channelKey)) {
+                return true;
+            }
+            if (h2Key instanceof ExplicitAddressPartitionKey
+                    || channelKey instanceof ExplicitAddressPartitionKey) {
+                return false;
+            }
+            return basePartitionKeyOf(h2Key).equals(basePartitionKeyOf(channelKey));
         }
     }
 
@@ -1807,9 +1850,27 @@ public final class NettyRequestSender {
      * ({@link NettyResponseFuture#basePartitionKey()}).
      */
     private static Object partitionKeyFor(Request request, @Nullable ProxyServer proxy) {
-        return ExplicitAddressPartitionKey.scope(
-                request.getChannelPoolPartitioning().getPartitionKey(request.getUri(), request.getVirtualHost(), proxy),
-                request.getAddress());
+        Object baseKey = request.getChannelPoolPartitioning()
+                .getPartitionKey(request.getUri(), request.getVirtualHost(), proxy);
+        // Must agree with NettyResponseFuture.computeBasePartitionKey: behind an HTTP/HTTPS proxy
+        // the explicit address is never dialed, so do not scope by it there.
+        boolean addressDialed = proxy == null || !proxy.getProxyType().isHttp()
+                || proxy.isIgnoredForHost(request.getUri().getHost());
+        return addressDialed ? ExplicitAddressPartitionKey.scope(baseKey, request.getAddress()) : baseKey;
+    }
+
+    // Per-host base of a partition key, unwrapping the per-IP / explicit-address scopes.
+    private static Object basePartitionKeyOf(Object partitionKey) {
+        Object key = partitionKey;
+        while (true) {
+            if (key instanceof RoundRobinPartitionKey) {
+                key = ((RoundRobinPartitionKey) key).getBaseKey();
+            } else if (key instanceof ExplicitAddressPartitionKey) {
+                key = ((ExplicitAddressPartitionKey) key).getBaseKey();
+            } else {
+                return key;
+            }
+        }
     }
 
     private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request, ProxyServer proxy, AsyncHandler<?> asyncHandler) {

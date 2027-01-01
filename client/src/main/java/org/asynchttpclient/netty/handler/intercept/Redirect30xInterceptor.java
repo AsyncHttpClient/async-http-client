@@ -267,6 +267,10 @@ public class Redirect30xInterceptor {
                 if (sameBase && !keepBody) {
                     // we can only assume the virtual host is still valid if the baseUrl is the same
                     requestBuilder.setVirtualHost(request.getVirtualHost());
+                    // Likewise the explicit address: it belongs to this target, and dropping it
+                    // would file the pinned channel under the plain pool key and let this hop
+                    // resolve DNS again if it needs a new connection.
+                    requestBuilder.setAddress(request.getAddress());
                 }
 
                 final Request nextRequest = requestBuilder.setUri(newUri).build();

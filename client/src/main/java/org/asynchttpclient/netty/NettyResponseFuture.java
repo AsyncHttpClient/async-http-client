@@ -737,12 +737,17 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
     // recomputed only when setTargetRequest changes the target. Tolerates null inputs: some unit tests
     // construct a future with no request/partitioning and never consult the key; production always has both.
     private Object computeBasePartitionKey() {
-        return targetRequest != null && connectionPoolPartitioning != null
-                ? ExplicitAddressPartitionKey.scope(
-                        connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(), targetRequest.getVirtualHost(),
-                                proxyServer),
-                        targetRequest.getAddress())
-                : null;
+        if (targetRequest == null || connectionPoolPartitioning == null) {
+            return null;
+        }
+        Object baseKey = connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(),
+                targetRequest.getVirtualHost(), proxyServer);
+        // Behind an HTTP/HTTPS proxy the socket goes to the proxy and the explicit address is
+        // never dialed, so scoping by it would only split reuse of the proxy connections.
+        // Direct and SOCKS connections do dial it (SOCKS is handed the pinned IP), so scope there.
+        boolean addressDialed = proxyServer == null || !proxyServer.getProxyType().isHttp()
+                || proxyServer.isIgnoredForHost(targetRequest.getUri().getHost());
+        return addressDialed ? ExplicitAddressPartitionKey.scope(baseKey, targetRequest.getAddress()) : baseKey;
     }
 
     /**

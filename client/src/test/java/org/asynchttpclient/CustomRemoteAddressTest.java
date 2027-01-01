@@ -36,7 +36,9 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.asynchttpclient.Dsl.config;
 import static org.asynchttpclient.Dsl.get;
+import static org.asynchttpclient.Dsl.post;
 import static org.asynchttpclient.test.TestUtils.TIMEOUT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -92,6 +94,67 @@ public class CustomRemoteAddressTest extends HttpTest {
                 assertEquals("first", r3.getResponseBody());
             });
         }
+    }
+
+    /**
+     * A same-host 303 rebuilds the request from an empty builder; the explicit address must be
+     * carried across like the virtual host, or the redirected hop resolves DNS again (here:
+     * localhost, i.e. the first server) instead of staying on the pinned second address. The
+     * 303 closes its connection so the hop cannot simply reuse the pinned channel.
+     */
+    @Test
+    public void explicitAddressSurvivesSameHost303() throws Throwable {
+        try (ServerSocket first = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+             ServerSocket second = bindSecondLoopback(first.getLocalPort())) {
+            serveRedirectAndBody(first, "first");
+            serveRedirectAndBody(second, "second");
+            String url = "http://localhost:" + first.getLocalPort() + "/redirect";
+            withClient(config().setFollowRedirect(true).setMaxRedirects(5)).run(client -> {
+                Response response = client.executeRequest(post(url).setBody("x").setFollowRedirect(true)
+                        .setAddress(InetAddress.getByName("127.0.0.2"))).get(TIMEOUT, SECONDS);
+                assertEquals("second", response.getResponseBody());
+            });
+        }
+    }
+
+    private static void serveRedirectAndBody(ServerSocket serverSocket, String body) {
+        Thread thread = new Thread(() -> {
+            while (!serverSocket.isClosed()) {
+                try (Socket socket = serverSocket.accept()) {
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                    String requestLine = reader.readLine();
+                    String line;
+                    int contentLength = 0;
+                    while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                        if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                            contentLength = Integer.parseInt(line.substring(15).trim());
+                        }
+                    }
+                    for (int i = 0; i < contentLength; i++) {
+                        reader.read();
+                    }
+                    OutputStream out = socket.getOutputStream();
+                    if (requestLine != null && requestLine.contains("/redirect")) {
+                        out.write(("HTTP/1.1 303 See Other\r\nLocation: /target\r\n"
+                                + "Content-Length: 0\r\nConnection: close\r\n\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                    } else {
+                        byte[] bytes = body.getBytes(StandardCharsets.US_ASCII);
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + bytes.length + "\r\n\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                        out.write(bytes);
+                    }
+                    out.flush();
+                } catch (IOException e) {
+                    if (!serverSocket.isClosed()) {
+                        throw new UncheckedIOException(e);
+                    }
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private static ServerSocket bindSecondLoopback(int port) throws IOException {
