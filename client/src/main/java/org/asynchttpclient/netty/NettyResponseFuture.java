@@ -25,6 +25,7 @@ import org.asynchttpclient.channel.ChannelPoolPartitioning;
 import org.asynchttpclient.netty.channel.ChannelState;
 import org.asynchttpclient.netty.channel.Channels;
 import org.asynchttpclient.netty.channel.ConnectionSemaphore;
+import org.asynchttpclient.netty.channel.ExplicitAddressPartitionKey;
 import org.asynchttpclient.netty.channel.RoundRobinPartitionKey;
 import org.asynchttpclient.netty.request.NettyRequest;
 import org.asynchttpclient.netty.timeout.TimeoutsHolder;
@@ -736,10 +737,17 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
     // recomputed only when setTargetRequest changes the target. Tolerates null inputs: some unit tests
     // construct a future with no request/partitioning and never consult the key; production always has both.
     private Object computeBasePartitionKey() {
-        return targetRequest != null && connectionPoolPartitioning != null
-                ? connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(), targetRequest.getVirtualHost(),
-                        proxyServer)
-                : null;
+        if (targetRequest == null || connectionPoolPartitioning == null) {
+            return null;
+        }
+        Object baseKey = connectionPoolPartitioning.getPartitionKey(targetRequest.getUri(),
+                targetRequest.getVirtualHost(), proxyServer);
+        // Behind an HTTP/HTTPS proxy the socket goes to the proxy and the explicit address is
+        // never dialed, so scoping by it would only split reuse of the proxy connections.
+        // Direct and SOCKS connections do dial it (SOCKS is handed the pinned IP), so scope there.
+        boolean addressDialed = proxyServer == null || !proxyServer.getProxyType().isHttp()
+                || proxyServer.isIgnoredForHost(targetRequest.getUri().getHost());
+        return addressDialed ? ExplicitAddressPartitionKey.scope(baseKey, targetRequest.getAddress()) : baseKey;
     }
 
     /**
@@ -819,8 +827,12 @@ public final class NettyResponseFuture<V> implements ListenableFuture<V> {
         }
 
         // Semaphore is keyed per host (base key), not the round-robin per-IP override: the permit is
-        // taken before the target IP is known and the connector may fail over to another IP.
+        // taken before the target IP is known and the connector may fail over to another IP. An
+        // explicit address scopes only connection reuse, so unwrap it here as well.
         Object partitionKey = basePartitionKey();
+        if (partitionKey instanceof ExplicitAddressPartitionKey) {
+            partitionKey = ((ExplicitAddressPartitionKey) partitionKey).getBaseKey();
+        }
         connectionSemaphore.acquireChannelLock(partitionKey, nonBlocking);
         Object prevKey = PARTITION_KEY_LOCK_FIELD.getAndSet(this, partitionKey);
         if (prevKey != null) {
