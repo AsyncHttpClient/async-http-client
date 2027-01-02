@@ -12,6 +12,8 @@
  */
 package org.asynchttpclient.handler.resumable;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.ReadOnlyHttpHeaders;
@@ -24,6 +26,7 @@ import org.asynchttpclient.HttpResponseStatus;
 import org.asynchttpclient.Request;
 import org.asynchttpclient.RequestBuilder;
 import org.asynchttpclient.Response;
+import org.asynchttpclient.netty.LazyResponseBodyPart;
 import org.asynchttpclient.uri.Uri;
 import org.junit.jupiter.api.Test;
 
@@ -52,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -61,8 +65,6 @@ import static org.mockito.Mockito.when;
  * @author Benjamin Hanzelmann
  */
 public class ResumableAsyncHandlerTest {
-
-    public static final byte[] T = new byte[0];
 
     @Test
     public void testAdjustRange() {
@@ -366,7 +368,6 @@ public class ResumableAsyncHandlerTest {
     public void testOnBodyPartReceived() throws Exception {
         ResumableAsyncHandler handler = new ResumableAsyncHandler();
         HttpResponseBodyPart bodyPart = mock(HttpResponseBodyPart.class);
-        when(bodyPart.getBodyPartBytes()).thenReturn(T);
         ByteBuffer buffer = ByteBuffer.allocate(0);
         when(bodyPart.getBodyByteBuffer()).thenReturn(buffer);
         State state = handler.onBodyPartReceived(bodyPart);
@@ -390,7 +391,6 @@ public class ResumableAsyncHandlerTest {
     @Test
     public void testOnBodyPartReceivedWithDecoratedAsyncHandler() throws Exception {
         HttpResponseBodyPart bodyPart = mock(HttpResponseBodyPart.class);
-        when(bodyPart.getBodyPartBytes()).thenReturn(new byte[0]);
         ByteBuffer buffer = ByteBuffer.allocate(0);
         when(bodyPart.getBodyByteBuffer()).thenReturn(buffer);
 
@@ -409,6 +409,47 @@ public class ResumableAsyncHandlerTest {
 
         State state = handler.onBodyPartReceived(bodyPart);
         assertEquals(State.CONTINUE, state, "State should be equal to the state returned from decoratedAsyncHandler");
+    }
+
+    @Test
+    public void testOnBodyPartReceivedCountsLazyPartWithoutCopyingIt() throws Exception {
+        ByteBuf buf = Unpooled.wrappedBuffer(new byte[42]);
+        MapResumableProcessor processor = new MapResumableProcessor();
+        ResumableAsyncHandler handler = new ResumableAsyncHandler(processor);
+        HttpResponseBodyPart bodyPart = new LazyResponseBodyPart(buf, false) {
+            @Override
+            public byte[] getBodyPartBytes() {
+                throw new AssertionError("counting must not copy the part");
+            }
+        };
+
+        try {
+            handler.onBodyPartReceived(bodyPart);
+            handler.onBodyPartReceived(bodyPart);
+        } finally {
+            buf.release();
+        }
+
+        assertEquals(84L, processor.load().get(""));
+    }
+
+    @Test
+    public void testOnBodyPartReceivedCountsWhatListenerLeftUnread() throws Exception {
+        ByteBuf buf = Unpooled.wrappedBuffer(new byte[42]);
+        MapResumableProcessor processor = new MapResumableProcessor();
+        ResumableAsyncHandler handler = new ResumableAsyncHandler(processor);
+        HttpResponseBodyPart bodyPart = new LazyResponseBodyPart(buf, false);
+        ResumableListener resumableListener = mock(ResumableListener.class);
+        doAnswer(invocation -> buf.skipBytes(10)).when(resumableListener).onBytesReceived(any());
+        handler.setResumableListener(resumableListener);
+
+        try {
+            handler.onBodyPartReceived(bodyPart);
+        } finally {
+            buf.release();
+        }
+
+        assertEquals(32L, processor.load().get(""));
     }
 
     @Test
